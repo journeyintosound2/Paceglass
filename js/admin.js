@@ -125,7 +125,7 @@ function renderDashboard() {
       </section>
     </div>
 
-    <p class="fineprint">The admin console shows who has access, never anyone's drink log. The security rules only let each person read their own log. As the Firebase project owner you could still see stored data in the Firebase console, so treat that access with care. Treat codes like passwords: anyone with a code can open that person's log.</p>
+    <p class="fineprint">The admin console lists who has access and does not display anyone's drink log. The security rules only let each person read their own log. Two things to keep in mind: a code opens that person's log, so anyone who can see a code here could sign in as them, and the Firebase project owner can see stored data in the Firebase console. Treat codes like passwords, and treat that access with care.</p>
   `;
 }
 

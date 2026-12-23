@@ -34,4 +34,12 @@ These are app design decisions based on the guidance above, not clinical rules. 
 
 - Use "might", "often" and "many people", because nothing is guaranteed for everyone.
 - Never suggest a level of drinking is "safe". Say it lowers risk.
-- Keep the withdrawal warning visible during the first week for anyone in "take a break" or "stop" mode whose baseline is 35+ a week, or who logged 8+ in a day in the last fortnight. These thresholds are a cautious app heuristic, not a clinical cut-off. Review them with a clinician.
+- Show the withdrawal warning to anyone who is "drinking heavily", whichever goal they chose. In the app that means a usual week of 35 or more, or an average of 5 or more a day over the filled-in days of the last fortnight (at least 4 days), or 8 or more on any day in the last fortnight. For "take a break" and "stop" it shows through the first week without a drink. For "cut back" it shows when the weekly limit is half or less of what they drink now and there is no step-down plan. These thresholds are a cautious app heuristic, not a clinical cut-off. Review them with a clinician.
+
+## Daily reads (js/content.js)
+
+The 21 reads are short, general self-help ideas written for the app. They are not quoted from any publication, and they have **not been reviewed by a clinician**. Where a read states a fact, it relies on a source already listed above (standard drinks, the guidelines, sleep, cravings passing). The rest are common behaviour-change techniques, described in general terms: counting drinks, urge surfing, deciding a number in advance, if-then plans, the "hungry, angry, lonely, tired" check, spacing drinks, delaying the first drink, swapping the drink while keeping the routine, and asking for support. Have a GP or alcohol and other drug clinician review them before any public release.
+
+## Check-in findings (js/stats.js)
+
+The mood and craving findings in Insights are simple averages of what the person entered, shown only once there are enough days to compare. They describe that person's own log and are worded as observations, not as cause and effect.

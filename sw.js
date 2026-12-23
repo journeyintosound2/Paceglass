@@ -2,7 +2,7 @@
 // Network first for the app's own files (so updates show up straight away when online),
 // falling back to the cache when offline. Fonts are cached after first use.
 
-const CACHE = 'paceglass-v6';
+const CACHE = 'paceglass-v7';
 const SHELL = [
   './',
   'index.html',
@@ -13,6 +13,7 @@ const SHELL = [
   'js/app.js',
   'js/cloud.js',
   'js/codes.js',
+  'js/content.js',
   'js/firebase-config.js',
   'js/dates.js',
   'js/drinks.js',
@@ -21,8 +22,10 @@ const SHELL = [
   'js/insights.js',
   'js/limits.js',
   'js/plan.js',
+  'js/reminders.js',
   'js/stats.js',
   'js/store.js',
+  'js/sync.js',
   'manifest.webmanifest',
   'icons/icon.svg',
   'icons/icon-192.png',

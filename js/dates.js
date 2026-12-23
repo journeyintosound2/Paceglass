@@ -13,8 +13,29 @@ export function fromKey(key) {
   return new Date(y, m - 1, d);
 }
 
+/**
+ * A Paceglass day runs from 4 am to 4 am, so a drink at 12.30 am still belongs to the night
+ * it was part of and the daily limit doesn't reset halfway through an evening.
+ */
+export const DAY_START_HOUR = 4;
+
+/** The Paceglass day a moment belongs to. */
+export function dayKeyFor(date = new Date()) {
+  return toKey(new Date(date.getTime() - DAY_START_HOUR * 3600000));
+}
+
 export function todayKey(now = new Date()) {
-  return toKey(now);
+  return dayKeyFor(now);
+}
+
+/** The moment a Paceglass day starts (4 am on that date) and ends (4 am the next morning). */
+export function dayStart(key) {
+  const d = fromKey(key);
+  d.setHours(DAY_START_HOUR, 0, 0, 0);
+  return d;
+}
+export function dayEnd(key) {
+  return dayStart(addDays(key, 1));
 }
 
 export function addDays(key, n) {
@@ -62,6 +83,7 @@ export const formatDay = (key) => fmt({ weekday: 'long', day: 'numeric', month: 
 export const formatShortDay = (key) => fmt({ weekday: 'short', day: 'numeric', month: 'short' }).format(fromKey(key));
 export const formatMonth = (year, month) => fmt({ month: 'long', year: 'numeric' }).format(new Date(year, month, 1));
 export const formatTime = (iso) => fmt({ hour: 'numeric', minute: '2-digit' }).format(new Date(iso));
+export const weekdayName = (dow) => ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][dow];
 export const weekdayLetters = (weekStartsOn = 1) => {
   const base = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
   return [...base.slice(weekStartsOn), ...base.slice(0, weekStartsOn)];

@@ -1,50 +1,60 @@
-// Paceglass app: renders the four screens and wires up interactions.
-// State lives in store.js; numbers come from stats.js; plans from plan.js; messages from insights.js.
+// Paceglass app: renders the five screens and wires up interactions.
+// State lives in store.js; numbers come from stats.js; plans from plan.js; messages from
+// insights.js; daily reads from content.js; merging and syncing from sync.js.
 
 import {
   addDays, daysBetween, formatDay, formatMonth, formatShortDay, formatTime, fromKey,
-  monthGrid, startOfWeek, toKey, todayKey, weekdayLetters,
+  monthGrid, startOfWeek, todayKey, weekdayLetters, weekdayName,
 } from './dates.js';
 import { DRINK_ICON_IDS, PRESETS, defaultDrinks, guessIcon, moveItem, standardDrinks } from './drinks.js';
 import { DRINK_ICONS, drinkIconSVG } from './drink-icons.js';
 import { glassSVG, setGlassLevel } from './glass.js';
+import { CRAVINGS, DAILY_READS, MOODS, readForDay } from './content.js';
 import {
-  CRAVING_TIPS, CUTBACK, MILD_WITHDRAWAL_SIGNS, PHASES, PLAN_SAFETY_TEXT, SAFETY_TEXT, SUPPORT,
-  URGENT_WITHDRAWAL_SIGNS, needsWithdrawalCaution, paceNote, phaseForHours, phaseIndex,
-  planStageFor, shouldSuggestPlan, todayMessage,
+  CRAVING_TIPS, CUTBACK, CUTTING_SAFETY_TEXT, MILD_WITHDRAWAL_SIGNS, PHASES, PLAN_SAFETY_TEXT, SAFETY_TEXT, SUPPORT,
+  URGENT_WITHDRAWAL_SIGNS, greeting, paceNote, phaseForHours, phaseIndex,
+  planStageFor, shouldSuggestPlan, todayMessage, withdrawalCaution,
 } from './insights.js';
 import { glassLimitOn, limitsOn } from './limits.js';
 import {
   PACES, buildPlan, isHeavy, planEnd, planPosition, recordCheckin, repeatPreviousStep, slowDown,
 } from './plan.js';
+import { formatReminderTime, parseTime, reminderICS } from './reminders.js';
 import {
-  STORAGE_KEY, addEntry, clearDay, createState, dayTotal, exportJSON, hasAnyData, hasStoredState, importJSON,
-  isLogged, load, markAlcoholFree, migrate, newerCopy, removeEntry, removeStored, save, setDayTotal, setNote,
-  updateSettings, userStorageKey,
+  STORAGE_KEY, addCravingRidden, addEntry, clearDay, createState, dayTotal, exportJSON, hasAnyData, hasStoredState,
+  importJSON, isAlcoholFree, isLogged, load, markAlcoholFree, migrate, removeEntry, removeStored,
+  replacedState, restoreEntry, save, setCap, setCheckin, setDayTotal, setNote, updateSettings, userStorageKey, wipedState,
 } from './store.js';
 import { cloudEnabled, friendlyError, getBackend } from './cloud.js';
 import { isCodeShape, normaliseCode } from './codes.js';
+import { mergeStates, syncOnce } from './sync.js';
 import {
-  currentAfStreak, hoursAlcoholFree, longestAfStreak, missingDays, monthSummary, planProgress,
-  recentWeeks, savings, summariseRange, weekSummary,
+  breakProgress, checkinInsights, checkinSeries, currentAfStreak, drinkBreakdown, hoursAlcoholFree,
+  longestAfStreak, milestones, missingDays, monthSummary, peakDrinkingWindow, planProgress, recentWeeks,
+  savings, summariseRange, weekSummary, weekdayPattern, weeklyReview,
 } from './stats.js';
+
+export const APP_VERSION = '0.6.0';
 
 // ---------------------------------------------------------------- state
 
 let state = createState();
 const ui = {
   tab: 'today',
-  calYear: new Date().getFullYear(),
-  calMonth: new Date().getMonth(),
+  calYear: fromKey(todayKey()).getFullYear(),
+  calMonth: fromKey(todayKey()).getMonth(),
   editingDay: null,
   onboardStep: 0,
-  deleteArmed: false,
   endPlanArmed: false,
   planDraft: null,
   editingDrinks: false,
   resetDrinksArmed: false,
   suppressClickUntil: 0,
+  confirm: null, // what the confirm sheet does when its main button is pressed
+  capDraft: 0,
 };
+
+const TABS = ['today', 'calendar', 'insights', 'toolkit', 'settings'];
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -61,16 +71,22 @@ const session = {
   memberId: null, // the person; their log is saved under this
   name: '',
   storageKey: STORAGE_KEY,
+  entered: false, // the app is open on this person's log
   offline: false,
   sync: 'idle', // 'idle' | 'saving' | 'saved' | 'error' | 'offline'
   saveTimer: null,
-  pending: null,
+  syncing: null, // the sync round in progress, if any
+  ready: false, // the account's copy has been downloaded and merged at least once this session
+  dirty: false, // there are changes on this device that haven't reached the account yet
+  rev: 0, // goes up with every local change, to spot edits made while a sync is running
+  pendingEntry: null,
 };
 
 /** Save on this device, and to the person's account when signed in. */
 function persist() {
+  session.rev++;
   if (!save(state, undefined, session.storageKey)) toast('Couldn\'t save on this device. Check storage isn\'t full or blocked.');
-  scheduleCloudSave();
+  if (session.memberId) { setDirty(true); scheduleSync(); }
 }
 
 function commit() {
@@ -185,42 +201,102 @@ const xIcon = (size = 18) => `<svg viewBox="0 0 24 24" width="${size}" height="$
 const closeBtn = (id) => `<button class="icon-btn" type="button" data-action="close-sheet" data-id="${id}" aria-label="Close">${xIcon(20)}</button>`;
 const list = (items) => `<ul>${items.map((g) => `<li>${esc(g)}</li>`).join('')}</ul>`;
 
-function cautionBlock({ withPlanButton = false } = {}) {
+function cautionBlock(kind = withdrawalCaution(state), { buttons = true } = {}) {
+  if (!kind) return '';
+  const hasPlan = Boolean(state.settings.plan);
+  const cutting = kind === 'cutting';
   return `<div class="caution" role="note">
-    <h3>Stopping after heavy drinking</h3>
-    <p>${esc(SAFETY_TEXT)}</p>
+    <h3>${cutting ? 'Cutting down from heavy drinking' : 'Stopping after heavy drinking'}</h3>
+    <p>${esc(cutting ? CUTTING_SAFETY_TEXT : SAFETY_TEXT)}</p>
     <p>National Alcohol and Other Drug Hotline: <a href="tel:1800250015">1800 250 015</a></p>
-    ${withPlanButton ? '<button class="btn btn-sm btn-quiet" type="button" data-action="open-plan">Cut down gradually instead</button>' : ''}
+    ${buttons ? `<div class="btn-row">
+      ${hasPlan ? '' : `<button class="btn btn-sm btn-quiet" type="button" data-action="open-plan">${cutting ? 'Build a step-down plan' : 'Cut down gradually instead'}</button>`}
+      <button class="btn btn-sm btn-plain" type="button" data-action="open-symptoms">Check symptoms</button>
+    </div>` : ''}
   </div>`;
 }
 
-// ---------------------------------------------------------------- render: Today
+const MOOD_MOUTHS = {
+  1: 'M8 16.6c1.2-1.7 2.6-2.4 4-2.4s2.8.7 4 2.4',
+  2: 'M8.5 16c1.1-.9 2.3-1.3 3.5-1.3s2.4.4 3.5 1.3',
+  3: 'M8.6 15.3h6.8',
+  4: 'M8.5 14.4c1.1.9 2.3 1.4 3.5 1.4s2.4-.5 3.5-1.4',
+  5: 'M7.8 13.8c1.2 1.9 2.7 2.8 4.2 2.8s3-.9 4.2-2.8',
+};
+
+function moodIcon(v, size = 28) {
+  return `<svg class="mood-icon m${v}" viewBox="0 0 24 24" width="${size}" height="${size}" aria-hidden="true">
+    <circle class="face" cx="12" cy="12" r="9.6"/><circle class="eye" cx="9" cy="10" r="1.15"/><circle class="eye" cx="15" cy="10" r="1.15"/>
+    <path class="mouth" d="${MOOD_MOUTHS[v] || MOOD_MOUTHS[3]}"/></svg>`;
+}
+
+const tickIcon = '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
+const flagIcon = '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M6 21V4M6 5h10l-2 4 2 4H6"/></svg>';
+const chevron = '<svg class="chev" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg>';
+
+/** The three numbers across the top of the glass card. What they are depends on the goal. */
+function heroStats(t, total, lim) {
+  const mode = state.settings.goalMode;
+  const streak = currentAfStreak(state, t);
+  if (mode === 'break') {
+    const b = breakProgress(state, t);
+    if (b && !b.upcoming) {
+      return [
+        [`${b.day}<small>/${b.total}</small>`, b.done ? 'break finished' : 'day of your break'],
+        [String(b.daysLeft), `${s(b.daysLeft, 'day')} to go`],
+        [String(streak), 'alcohol-free in a row'],
+      ];
+    }
+  }
+  if (mode !== 'cutback') {
+    const hours = hoursAlcoholFree(state);
+    const week = weekSummary(state, t, t);
+    return [
+      hours < 48 ? [String(Math.floor(hours)), `${s(Math.floor(hours), 'hour')} alcohol-free`] : [String(Math.floor(hours / 24)), 'days alcohol-free'],
+      [String(week.afDays), `alcohol-free ${s(week.afDays, 'day')} this week`],
+      [String(longestAfStreak(state)), 'longest run'],
+    ];
+  }
+  const left = Math.round((lim.daily - total) * 10) / 10;
+  const wk = lim.fromPlan
+    ? summariseRange(state, lim.pos.step.start, addDays(lim.pos.step.start, 6), t).total
+    : weekSummary(state, t, t).total;
+  return [
+    left >= 0 ? [fmt(left), 'left today'] : [fmt(-left), 'over today'],
+    [`${fmt(wk)}<small>/${fmt(lim.weekly)}</small>`, lim.fromPlan ? 'this step' : 'this week'],
+    [String(streak), 'alcohol-free in a row'],
+  ];
+}
 
 function renderToday() {
   const t = today();
+  const now = new Date();
   const day = state.days[t];
   const total = dayTotal(day);
   const preset = selectedPreset();
   const msg = todayMessage(state, t);
   const pace = paceNote(state, t);
   const missing = missingDays(state, t);
-  const { weekStartsOn } = state.settings;
+  const { weekStartsOn, goalMode } = state.settings;
   const weekStart = startOfWeek(t, weekStartsOn);
   const letters = weekdayLetters(weekStartsOn);
   const entries = day?.entries || [];
   const manual = day?.manual || 0;
   const ref = glassRef(t);
   const lim = limitsOn(state, t);
+  const caution = withdrawalCaution(state);
+  const cap = Number(day?.cap) || 0;
+  const holdSteady = lim.fromPlan && lim.afDays === 0;
+  const markedAf = isAlcoholFree(day);
+  const firstName = session.name ? session.name.trim().split(/\s+/)[0] : '';
 
   $('#view-today').innerHTML = `
-    <header class="page-head">
-      <span class="badge">${esc(formatDay(t))}</span>
-      <h1 id="today-title">Today</h1>
+    <header class="page-head today-head">
+      <p class="eyebrow">${esc(formatDay(t))}${now.getHours() < 4 ? ' · late night' : ''}</p>
+      <h1 id="today-title">${esc(greeting(now))}${firstName ? `, ${esc(firstName)}` : ''}</h1>
     </header>
 
-    ${needsWithdrawalCaution(state) ? cautionBlock({ withPlanButton: !state.settings.plan }) : ''}
-    ${checkinCard(t)}
-    ${!needsWithdrawalCaution(state) && shouldSuggestPlan(state) ? suggestPlanCard() : ''}
+    ${cautionBlock(caution)}
 
     ${missing.length ? `
       <div class="notice">
@@ -228,44 +304,59 @@ function renderToday() {
         <button class="btn btn-sm btn-quiet" type="button" data-action="goto-missing" data-key="${missing[0]}">Fill in</button>
       </div>` : ''}
 
-    <section class="card hero-card">
+    <section class="hero ${total > ref ? 'is-over' : ''}">
+      <div class="hero-stats">
+        ${heroStats(t, total, lim).map(([n, label]) => `<div class="hs"><b class="num">${n}</b><span>${esc(label)}</span></div>`).join('')}
+      </div>
       <button class="pour" type="button" data-action="pour" aria-describedby="pour-label">
-        ${glassSVG({ level: total / ref, kind: total > ref ? 'over' : 'drink' })}
+        ${glassSVG({ level: total / ref, kind: total > ref ? 'over' : 'drink', fancy: true, cap: cap ? cap / ref : null })}
         <span class="pour-count"><span class="n num" id="today-total">${fmt(total)}</span><span class="u">standard ${s(total, 'drink')} today</span></span>
         <span class="ripple"></span>
       </button>
-      <p class="pour-label" id="pour-label">Tap the glass to add ${esc(articleFor(preset.label))} ${esc(drinkName(preset))}
-        <span>${fmt(preset.std)} standard ${s(preset.std, 'drink')}${lim.daily > 0 ? `. Today's limit is ${lim.daily}.` : ''}</span></p>
+      <p class="pour-label" id="pour-label"><b>Tap the glass</b> to add ${esc(articleFor(preset.label))} ${esc(drinkName(preset))}
+        <span>${fmt(preset.std)} standard ${s(preset.std, 'drink')}${lim.daily > 0 ? ` · today's limit is ${fmt(lim.daily)}` : ''}</span></p>
       <p class="pace" id="pace">${esc(pace || '')}</p>
-      <p class="message ${msg.tone}" aria-live="polite" id="today-msg">${esc(msg.text)}</p>
+      <div class="hero-actions">
+        ${markedAf
+          ? `<span class="hero-chip is-on">${tickIcon} Alcohol-free today</span>`
+          : total === 0 && !holdSteady ? `<button class="hero-chip" type="button" data-action="mark-af" data-key="${t}">${tickIcon} Alcohol-free today</button>` : ''}
+        ${goalMode === 'cutback' && lim.daily > 0 ? `<button class="hero-chip ${cap ? 'is-on' : ''}" type="button" data-action="open-cap">${flagIcon} ${cap ? `Tonight's plan: ${fmt(cap)}` : 'Plan tonight'}</button>` : ''}
+      </div>
     </section>
+
+    <p class="message ${msg.tone}" aria-live="polite" id="today-msg">${esc(msg.text)}</p>
 
     ${drinksSection(preset)}
 
+    ${entries.length || manual ? `
     <section class="card block">
       <h2>Today's drinks</h2>
-      ${entries.length || manual ? `
-        <ul class="log">
-          ${entries.slice().reverse().map((e) => `
-            <li>
-              <time datetime="${esc(e.t)}">${esc(formatTime(e.t))}</time>
-              <span>${esc(e.label)}</span>
-              <span class="std">${fmt(e.std)}</span>
-              <button class="remove" type="button" data-action="remove-entry" data-key="${t}" data-id="${esc(e.id)}" aria-label="Remove ${esc(e.label)} at ${esc(formatTime(e.t))}">${xIcon()}</button>
-            </li>`).join('')}
-          ${manual ? `<li><time></time><span>Changed by hand</span><span class="std">${manual > 0 ? '+' : ''}${fmt(manual)}</span><span></span></li>` : ''}
-        </ul>` : day ? `
-        <p class="muted">Today is marked alcohol-free.</p>` : `
-        <p class="muted">${lim.fromPlan && lim.afDays === 0
-          ? 'Nothing yet. Log each drink as you have it. While you\'re stepping down from heavy drinking, keep each day steady: a sudden alcohol-free day can bring on withdrawal.'
-          : 'Nothing yet. If today stays alcohol-free, mark it so it counts towards your streak.'}</p>
-        <button class="btn btn-sm btn-quiet" type="button" data-action="mark-af" data-key="${t}">Mark today alcohol-free</button>`}
-    </section>
+      <ul class="log">
+        ${entries.slice().reverse().map((e) => `
+          <li>
+            <time datetime="${esc(e.t)}">${esc(formatTime(e.t))}</time>
+            <span>${esc(e.label)}</span>
+            <span class="std">${fmt(e.std)}</span>
+            <button class="remove" type="button" data-action="remove-entry" data-key="${t}" data-id="${esc(e.id)}" aria-label="Remove ${esc(e.label)} at ${esc(formatTime(e.t))}">${xIcon()}</button>
+          </li>`).join('')}
+        ${manual ? `<li><time></time><span>Changed by hand</span><span class="std">${manual > 0 ? '+' : ''}${fmt(manual)}</span><span></span></li>` : ''}
+      </ul>
+    </section>` : holdSteady ? `
+    <p class="tiny hold-note">While you're stepping down from heavy drinking, keep each day steady. A sudden alcohol-free day can bring on withdrawal.</p>` : ''}
+
+    ${milestoneCard(t)}
+    ${breakFinishedCard(t)}
+    ${checkinCard(t)}
+    ${!caution && shouldSuggestPlan(state) ? suggestPlanCard() : ''}
+    ${reviewCard(t)}
+
+    ${dailyCheckinCard(t)}
+    ${readCard(t)}
 
     ${state.settings.plan ? planCard(t) : ''}
 
     <section class="card block">
-      <h2>This week</h2>
+      <div class="block-head"><h2>This week</h2><button class="link-btn" type="button" data-action="goto-calendar">Calendar</button></div>
       <div class="week-strip">
         ${[0, 1, 2, 3, 4, 5, 6].map((i) => {
           const k = addDays(weekStart, i);
@@ -276,6 +367,90 @@ function renderToday() {
       ${state.settings.plan ? '' : weekMeter(t)}
     </section>
   `;
+}
+
+/** The one-tap daily check-in: how you feel, and how strong cravings have been. */
+function dailyCheckinCard(key, { inSheet = false } = {}) {
+  const day = state.days[key];
+  const mood = day?.mood ?? null;
+  const crave = day?.crave ?? null;
+  const isToday = key === today();
+  return `
+    <section class="${inSheet ? 'block' : 'card block'} checkin-daily" data-key="${key}">
+      <div class="block-head">
+        <h2>${isToday ? 'How\'s today?' : 'How was it?'}</h2>
+        ${mood != null && crave != null ? `<span class="done-pill">${tickIcon} Checked in</span>` : '<span class="tiny">Two taps</span>'}
+      </div>
+      <div class="mood-row" role="radiogroup" aria-label="Mood">
+        ${MOODS.map((m) => `<button class="mood-btn" type="button" role="radio" aria-checked="${mood === m.value}" data-action="set-mood" data-key="${key}" data-v="${m.value}">
+          ${moodIcon(m.value)}<span>${esc(m.label)}</span></button>`).join('')}
+      </div>
+      <div class="crave-row" role="radiogroup" aria-label="Cravings">
+        <span class="row-label">Cravings</span>
+        ${CRAVINGS.map((c) => `<button class="opt" type="button" role="radio" aria-checked="${crave === c.value}" data-action="set-crave" data-key="${key}" data-v="${c.value}">${esc(c.label)}</button>`).join('')}
+      </div>
+    </section>`;
+}
+
+function todaysRead(t = today()) {
+  return readForDay(Math.max(0, daysBetween(state.settings.startDate, t)));
+}
+
+function readCard(t) {
+  const read = todaysRead(t);
+  const done = (state.settings.readsDone || []).includes(read.id);
+  return `
+    <button class="card read-card" type="button" data-action="open-read" data-id="${esc(read.id)}">
+      <span class="read-top"><span class="badge teal">Today's read · 1 min</span>${done ? `<span class="done-pill">${tickIcon} Read</span>` : ''}</span>
+      <b>${esc(read.title)}</b>
+      <span class="muted small">${esc(read.body[0].split('. ')[0])}.</span>
+      ${chevron}
+    </button>`;
+}
+
+function milestoneCard(t) {
+  const seen = new Set(state.settings.milestonesSeen || []);
+  const fresh = milestones(state, t).reached.filter((m) => !seen.has(m.id));
+  if (!fresh.length) return '';
+  // The highest new one in each group; the rest are implied by it.
+  const top = Object.values(Object.fromEntries(fresh.map((m) => [m.group, m])));
+  return `<section class="card milestone-card">
+    <div class="medal" aria-hidden="true"><svg viewBox="0 0 24 24" width="26" height="26"><path d="M12 3l2.6 5.6 6.1.7-4.5 4.2 1.2 6-5.4-3-5.4 3 1.2-6L3.3 9.3l6.1-.7Z"/></svg></div>
+    <div class="milestone-text">
+      <span class="badge gold">Milestone</span>
+      <h2>${esc(top[0].label)}</h2>
+      ${top.length > 1 ? `<p class="small muted">Also: ${esc(top.slice(1).map((m) => m.label.toLowerCase()).join(', '))}.</p>` : ''}
+    </div>
+    <button class="btn btn-sm btn-primary" type="button" data-action="milestones-seen">Nice</button>
+  </section>`;
+}
+
+function breakFinishedCard(t) {
+  const b = breakProgress(state, t);
+  if (!b || !b.done) return '';
+  return `<section class="card checkin good">
+    <h2>${b.total} days done</h2>
+    <p>Your break has finished: ${b.afDays} alcohol-free ${s(b.afDays, 'day')} filled in${b.drinkDays ? `, and ${b.drinkDays} with a drink` : ''}. What next is up to you.</p>
+    <div class="btn-row">
+      <button class="btn btn-sm btn-primary" type="button" data-action="break-extend">Keep going another ${b.total}</button>
+      <button class="btn btn-sm btn-quiet" type="button" data-action="break-to-cutback">Drink within limits</button>
+    </div>
+  </section>`;
+}
+
+/** A look back at last week, shown for the first few days of a new one. */
+function reviewCard(t) {
+  const r = weeklyReview(state, t);
+  if (!r || r.dayInWeek > 2 || state.settings.reviewSeen === r.last.start) return '';
+  const { last, before } = r;
+  const diff = before ? Math.round((last.total - before.total) * 10) / 10 : null;
+  const cutback = state.settings.goalMode === 'cutback';
+  return `<section class="card review-card">
+    <span class="badge">Last week</span>
+    <h2>${fmt(last.total)} standard ${s(last.total, 'drink')}, ${last.afDays} alcohol-free ${s(last.afDays, 'day')}</h2>
+    <p class="small muted">${cutback ? (last.total <= r.limit ? `Within your limit of ${fmt(r.limit)}. ` : `Over your limit of ${fmt(r.limit)}. A new week is a clean start. `) : ''}${diff == null ? '' : diff < 0 ? `That's ${fmt(-diff)} fewer than the week before.` : diff > 0 ? `That's ${fmt(diff)} more than the week before.` : 'The same as the week before.'}${last.loggedDays < 7 ? ` ${last.loggedDays} of 7 days were filled in.` : ''}</p>
+    <button class="link-btn" type="button" data-action="review-seen" data-key="${last.start}">Got it</button>
+  </section>`;
 }
 
 function weekMeter(t) {
@@ -385,36 +560,46 @@ function renderCalendar() {
   const { calYear: y, calMonth: m } = ui;
   const weeks = monthGrid(y, m, state.settings.weekStartsOn);
   const sum = monthSummary(state, y, m, t);
-  const isCurrentMonth = y === new Date().getFullYear() && m === new Date().getMonth();
+  const tDate = fromKey(t);
+  const isCurrentMonth = y === tDate.getFullYear() && m === tDate.getMonth();
 
   $('#view-calendar').innerHTML = `
-    <section class="card cal-card">
+    <header class="page-head">
+      <p class="eyebrow">Calendar</p>
       <div class="month-nav">
-        <button class="icon-btn" type="button" data-action="month" data-dir="-1" aria-label="Previous month">
-          <svg viewBox="0 0 24 24" width="20" height="20"><path d="M15 5l-7 7 7 7"/></svg></button>
         <h1 id="calendar-title">${esc(formatMonth(y, m))}</h1>
-        <button class="icon-btn" type="button" data-action="month" data-dir="1" aria-label="Next month" ${isCurrentMonth ? 'disabled' : ''}>
-          <svg viewBox="0 0 24 24" width="20" height="20"><path d="M9 5l7 7-7 7"/></svg></button>
+        <div class="month-btns">
+          <button class="icon-btn" type="button" data-action="month" data-dir="-1" aria-label="Previous month">
+            <svg viewBox="0 0 24 24" width="20" height="20"><path d="M15 5l-7 7 7 7"/></svg></button>
+          <button class="icon-btn" type="button" data-action="month" data-dir="1" aria-label="Next month" ${isCurrentMonth ? 'disabled' : ''}>
+            <svg viewBox="0 0 24 24" width="20" height="20"><path d="M9 5l7 7-7 7"/></svg></button>
+        </div>
       </div>
+    </header>
+
+    <section class="card cal-card">
       <div class="cal" role="grid" aria-labelledby="calendar-title">
         ${weekdayLetters(state.settings.weekStartsOn).map((l) => `<div class="dow" aria-hidden="true">${l}</div>`).join('')}
         ${weeks.flat().map((k) => {
           if (!k) return '<div aria-hidden="true"></div>';
           const future = daysBetween(t, k) > 0;
           const kind = dayKind(k, t);
+          const d = state.days[k];
           return `<button class="cell ${k === t ? 'is-today' : ''}" type="button" data-action="edit-day" data-key="${k}"
             ${future ? 'disabled' : ''} aria-label="${esc(dayLabel(k))}">
             <span class="date" aria-hidden="true">${fromKey(k).getDate()}</span>
             ${glassForDay(k)}
-            <span class="amt" aria-hidden="true">${kind === 'drink' || kind === 'over' ? fmt(dayTotal(state.days[k])) : ''}</span>
+            <span class="amt" aria-hidden="true">${kind === 'drink' || kind === 'over' ? fmt(dayTotal(d)) : ''}</span>
+            ${d?.mood ? `<i class="mk m${d.mood}" aria-hidden="true"></i>` : ''}
           </button>`;
         }).join('')}
       </div>
       <div class="legend" aria-label="Key">
         <span>${glassSVG({ kind: 'af' })} Alcohol-free</span>
-        <span>${glassSVG({ kind: 'drink', level: 0.6 })} Within the day's limit</span>
+        <span>${glassSVG({ kind: 'drink', level: 0.6 })} Within the limit</span>
         <span>${glassSVG({ kind: 'over', level: 1 })} Over it</span>
         <span>${glassSVG({ kind: 'empty' })} Not filled in</span>
+        <span><i class="mk m4 inline" aria-hidden="true"></i> Mood</span>
       </div>
     </section>
 
@@ -455,38 +640,48 @@ function renderInsights() {
   const days = Math.floor(hours / 24);
   const stretchN = hours < 24 ? Math.floor(hours) : days;
   const stretchUnit = hours < 24 ? s(stretchN, 'hour') : s(stretchN, 'day');
+  const caution = withdrawalCaution(state);
+  const weeks = recentWeeks(state, t, 8);
 
   $('#view-insights').innerHTML = `
     <header class="page-head">
-      <span class="badge">Insights</span>
-      <h1 id="insights-title">What's changing</h1>
-      <p class="lede">The gains you might notice, and what might feel hard right now.</p>
+      <p class="eyebrow">Insights</p>
+      <h1 id="insights-title">Your progress</h1>
     </header>
 
-    ${needsWithdrawalCaution(state) ? cautionBlock({ withPlanButton: !plan }) : ''}
+    ${cautionBlock(caution)}
+
+    <section class="progress-hero">
+      <div class="ph-main">
+        <span>Not spent on alcohol</span>
+        <b class="num">${money(Math.max(0, sv.dollars))}</b>
+      </div>
+      <div class="ph-grid">
+        <div><b class="num">${fmt(Math.max(0, sv.drinks))}</b><span>fewer drinks</span></div>
+        <div><b class="num">${Math.max(0, sv.kilojoules).toLocaleString('en-AU')}</b><span>kilojoules</span></div>
+        <div><b class="num">${streak}</b><span>alcohol-free in a row</span></div>
+      </div>
+    </section>
+    <p class="tiny">Compared with your usual ${baselinePerWeek} a week, over the ${sv.days} ${s(sv.days, 'day')} you've filled in since you started. Kilojoules are from the alcohol alone.</p>
 
     ${plan ? planInsights(t) : ''}
-
-    <div class="tiles">
-      <div class="tile"><b class="num">${fmt(Math.max(0, sv.drinks))}</b><span>fewer drinks than before</span></div>
-      <div class="tile"><b class="num">${money(Math.max(0, sv.dollars))}</b><span>not spent on alcohol</span></div>
-      <div class="tile"><b class="num">${Math.max(0, sv.kilojoules).toLocaleString('en-AU')}</b><span>kilojoules not consumed</span></div>
-      <div class="tile"><b class="num">${streak}</b><span>alcohol-free days in a row</span></div>
-    </div>
-    <p class="tiny">Compared with your usual ${baselinePerWeek} a week, over the ${sv.days} ${s(sv.days, 'day')} you've filled in since you started. Kilojoules are from the alcohol alone.</p>
 
     ${plan ? '' : `
     <section class="card block">
       <h2>Week by week</h2>
-      <div class="chart" id="week-chart">${weekChart(recentWeeks(state, t, 8), goalMode === 'cutback' ? weeklyLimit : null, baselinePerWeek)}</div>
-      <p class="chart-readout" id="chart-readout" aria-live="polite">${esc(weekReadout(recentWeeks(state, t, 8).at(-1)))}</p>
+      <div class="chart" id="week-chart">${weekChart(weeks, goalMode === 'cutback' ? weeklyLimit : null, baselinePerWeek)}</div>
+      <p class="chart-readout" id="chart-readout" aria-live="polite">${esc(weekReadout(weeks.at(-1)))}</p>
     </section>`}
+
+    ${patternsCard(t)}
+    ${moodCard(t)}
+    ${milestonesSection(t)}
 
     ${goalMode === 'cutback' && !plan ? `
     <section class="card block">
       <h2>Cutting back</h2>
       <div class="phase-body">${gainsHard(CUTBACK.gains, CUTBACK.hard)}</div>
-      ${shouldSuggestPlan(state) ? '' : '<button class="btn btn-sm btn-quiet" type="button" data-action="open-plan">Build a step-down plan</button>'}
+      ${shouldSuggestPlan(state) || caution ? '' : '<button class="btn btn-sm btn-quiet" type="button" data-action="open-plan">Build a step-down plan</button>'}
     </section>` : ''}
 
     <section class="card block">
@@ -495,14 +690,16 @@ function renderInsights() {
         <span class="lbl">${stretchUnit} alcohol-free</span>
         <span class="muted small">${dayTotal(state.days[t]) > 0
           ? `You've had a drink today, so this restarts. Your longest run of alcohol-free days is ${best}.`
-          : `Since your last logged drink. Your longest run of alcohol-free days is ${best}.`}</span>
+          : hours === 0
+            ? `Counted from days you've filled in. Mark a day alcohol-free to start a stretch. Your longest run is ${best}.`
+            : `Counted from days you've filled in. Your longest run of alcohol-free days is ${best}.`}</span>
       </div>`}
       <h2>Alcohol-free stretches</h2>
       <p class="muted small">What tends to happen the longer you go without a drink. Tap a stage to read it.</p>
       <ol class="timeline">
         ${PHASES.map((p, i) => `
-          <li class="${i < pi ? 'done' : i === pi ? 'now' : ''}">
-            <details ${i === pi && !plan ? 'open' : ''}>
+          <li class="${hours > 0 && i < pi ? 'done' : hours > 0 && i === pi ? 'now' : ''}">
+            <details ${hours > 0 && i === pi && !plan ? 'open' : ''}>
               <summary><span class="t">${esc(p.title)}</span><span class="when">${esc(phaseWhen(p, i))}</span></summary>
               <div class="phase-body">
                 ${gainsHard(p.gains, p.hard)}
@@ -513,16 +710,108 @@ function renderInsights() {
       </ol>
     </section>
 
-    <section class="card block">
-      <h2>Support</h2>
-      <ul class="list-plain support">
-        ${SUPPORT.map((x) => `<li><div><div class="name">${esc(x.name)}</div><div class="detail">${esc(x.detail)}</div></div>
-          ${x.phone ? `<a class="btn btn-sm btn-quiet" href="tel:${x.phone.replace(/\s/g, '')}">${esc(x.phone)}</a>` : `<a class="btn btn-sm btn-quiet" href="${esc(x.url)}" target="_blank" rel="noopener">Open</a>`}</li>`).join('')}
-      </ul>
-      <button class="btn btn-quiet btn-block" type="button" data-action="open-craving">Ride out a craving</button>
-      <p class="fineprint">Paceglass offers general information, not medical advice. If you're worried about your drinking or how you feel, talk to your GP.</p>
-    </section>
+    <p class="fineprint">Paceglass offers general information, not medical advice. If you're worried about your drinking or how you feel, talk to your GP. Support lines are in <button class="inline-link" type="button" data-action="goto-toolkit">Toolkit</button>.</p>
   `;
+}
+
+const hourLabel = (h) => `${h % 12 || 12} ${h < 12 ? 'am' : 'pm'}`;
+
+/** Which days, times and drinks make up most of the total. */
+function patternsCard(t) {
+  const { weekStartsOn } = state.settings;
+  const pat = weekdayPattern(state, t, 8);
+  const filled = pat.reduce((n, p) => n + p.days, 0);
+  if (filled < 7) {
+    return `<section class="card block"><h2>Your patterns</h2>
+      <p class="muted small">Once about a week is filled in, this shows which days and times you drink most, so you know where to aim.</p></section>`;
+  }
+  const order = [...Array(7)].map((_, i) => pat[(i + Number(weekStartsOn)) % 7]);
+  const max = Math.max(0.1, ...order.map((p) => p.average));
+  const heaviest = order.filter((p) => p.days > 0).sort((a, b) => b.average - a.average)[0];
+  const lightest = order.filter((p) => p.days > 0).sort((a, b) => a.average - b.average)[0];
+  const win = peakDrinkingWindow(state, t, 56);
+  const bd = drinkBreakdown(state, t, 56);
+  const lines = [];
+  if (heaviest.average > 0) {
+    lines.push(`${weekdayName(heaviest.dow)}s are your biggest day, averaging ${fmt(heaviest.average)}.${lightest.dow !== heaviest.dow ? ` ${weekdayName(lightest.dow)}s are your lightest${lightest.average > 0 ? `, at ${fmt(lightest.average)}` : ''}.` : ''}`);
+  }
+  if (win) lines.push(`About ${Math.round(win.share * 100)}% of what you tap in is between ${hourLabel(win.fromHour)} and ${hourLabel(win.toHour)}.`);
+  if (bd.rows.length && bd.total > 0 && bd.rows[0].label !== 'Entered as a total') {
+    lines.push(`${esc(bd.rows[0].label)} makes up ${Math.round((bd.rows[0].std / bd.total) * 100)}% of your standard drinks.`);
+  }
+  return `<section class="card block">
+    <h2>Your patterns</h2>
+    <p class="muted small">Average standard drinks by day, over the days you've filled in during the last 8 weeks.</p>
+    <div class="dow-chart" role="img" aria-label="${esc(order.map((p) => `${weekdayName(p.dow)} ${fmt(p.average)}`).join(', '))}">
+      ${order.map((p) => `<div class="dow-col ${p === heaviest && p.average > 0 ? 'is-peak' : ''}">
+        <span class="v num">${p.days ? fmt(p.average) : '–'}</span>
+        <span class="bar"><i style="height:${Math.max(p.average > 0 ? 6 : 0, (p.average / max) * 100)}%"></i></span>
+        <span class="d">${weekdayName(p.dow).slice(0, 3)}</span>
+      </div>`).join('')}
+    </div>
+    ${lines.length ? `<ul class="plain-points">${lines.map((l) => `<li>${l}</li>`).join('')}</ul>` : ''}
+  </section>`;
+}
+
+/** The last fortnight of check-ins, and what they show so far. */
+function moodCard(t) {
+  const series = checkinSeries(state, t, 14);
+  const ins = checkinInsights(state, t);
+  const any = series.some((d) => d.mood != null || d.crave != null);
+  if (!any) {
+    return `<section class="card block"><h2>Mood and cravings</h2>
+      <p class="muted small">Use the two-tap check-in on the Today screen. After a few days this shows how your mood and cravings are tracking, and how mornings compare after alcohol-free nights.</p></section>`;
+  }
+  const W = 340, H = 132, padL = 8, padR = 8, top = 12, moodH = 70, craveBase = 122;
+  const step = (W - padL - padR) / series.length;
+  const x = (i) => padL + i * step + step / 2;
+  const y = (m) => top + ((5 - m) / 4) * moodH;
+  const pts = series.map((d, i) => (d.mood != null ? [x(i), y(d.mood)] : null));
+  let path = '', pen = false;
+  for (const p of pts) {
+    if (!p) { pen = false; continue; }
+    path += `${pen ? 'L' : 'M'}${p[0].toFixed(1)},${p[1].toFixed(1)} `;
+    pen = true;
+  }
+  const lines = [];
+  if (ins.moodAfterAf != null && ins.moodAfterDrinking != null) {
+    lines.push(`The day after an alcohol-free day, your mood has averaged ${fmt(ins.moodAfterAf)} out of 5. The day after drinking, ${fmt(ins.moodAfterDrinking)}.`);
+  } else if (ins.count >= 3) {
+    lines.push(`Your mood has averaged ${fmt(ins.moodAverage)} out of 5 across ${ins.count} check-ins. Keep going and this will compare mornings after alcohol-free days with mornings after drinking.`);
+  }
+  if (ins.craveTrend) {
+    const d = ins.craveTrend.recent - ins.craveTrend.early;
+    lines.push(d < -0.3 ? 'Cravings have eased since you started checking in.' : d > 0.3 ? 'Cravings have been stronger lately. The Toolkit has things to try when one hits.' : 'Cravings are about as strong as when you started checking in.');
+  }
+  return `<section class="card block">
+    <h2>Mood and cravings</h2>
+    <div class="chart mood-chart">
+      <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Mood and cravings for the last 14 days">
+        ${[1, 3, 5].map((m) => `<line class="grid" x1="${padL}" x2="${W - padR}" y1="${y(m)}" y2="${y(m)}"/>`).join('')}
+        ${series.map((d, i) => (d.crave ? `<rect class="crave-bar c${d.crave}" x="${x(i) - 5}" y="${craveBase - d.crave * 7}" width="10" height="${d.crave * 7}" rx="3"/>` : `<rect class="crave-bar c0" x="${x(i) - 5}" y="${craveBase - 2}" width="10" height="2" rx="1"/>`)).join('')}
+        ${path ? `<path class="mood-line" d="${path}"/>` : ''}
+        ${pts.map((p, i) => (p ? `<circle class="mood-dot m${series[i].mood}" cx="${p[0]}" cy="${p[1]}" r="4.5"/>` : '')).join('')}
+      </svg>
+      <div class="chart-key"><span><i class="k mood"></i>Mood, low to high</span><span><i class="k crave"></i>Cravings</span><span>Last 14 days</span></div>
+    </div>
+    ${lines.length ? `<ul class="plain-points">${lines.map((l) => `<li>${esc(l)}</li>`).join('')}</ul>` : ''}
+  </section>`;
+}
+
+function milestonesSection(t) {
+  const { reached, next } = milestones(state, t);
+  const top = Object.values(Object.fromEntries(reached.map((m) => [m.group, m])));
+  return `<section class="card block">
+    <h2>Milestones</h2>
+    ${top.length ? `<div class="medals">${top.map((m) => `<span class="medal-chip"><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 3l2.6 5.6 6.1.7-4.5 4.2 1.2 6-5.4-3-5.4 3 1.2-6L3.3 9.3l6.1-.7Z"/></svg>${esc(m.label)}</span>`).join('')}</div>`
+      : '<p class="muted small">Your first ones are close. They count filling in your days and riding out cravings as well as alcohol-free days.</p>'}
+    <ul class="next-list">
+      ${next.map((m) => `<li>
+        <div class="next-top"><span>${esc(m.label)}</span><span class="num">${fmt(m.value)} of ${m.target}</span></div>
+        <div class="meter slim"><i style="width:${Math.min(100, (m.value / m.target) * 100)}%"></i></div>
+      </li>`).join('')}
+    </ul>
+  </section>`;
 }
 
 function planInsights(t) {
@@ -651,6 +940,74 @@ function planChart(prog) {
   <div class="chart-key"><span><i class="k planned"></i>Planned</span><span><i class="k actual"></i>What you had</span><span><i class="k over"></i>Over the plan</span></div>`;
 }
 
+// ---------------------------------------------------------------- render: Toolkit
+
+const toolIcons = {
+  wave: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 9c2.5-3 5-3 7.5 0s5 3 7.5 0 3.5-2.2 5-1M2 16c2.5-3 5-3 7.5 0s5 3 7.5 0 3.5-2.2 5-1"/></svg>',
+  breath: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><circle cx="12" cy="12" r="8.5" stroke-dasharray="3 3.4"/></svg>',
+  flag: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 21V4M6 5h11l-2.4 4 2.4 4H6"/></svg>',
+  pulse: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h4.5l2.2-6 4 13 2.6-7H22"/></svg>',
+};
+
+function renderToolkit() {
+  const t = today();
+  const read = todaysRead(t);
+  const done = new Set(state.settings.readsDone || []);
+  const cutback = state.settings.goalMode === 'cutback';
+  const cap = Number(state.days[t]?.cap) || 0;
+  $('#view-toolkit').innerHTML = `
+    <header class="page-head">
+      <p class="eyebrow">Toolkit</p>
+      <h1 id="toolkit-title">For the hard moments</h1>
+    </header>
+
+    <button class="tool tool-main" type="button" data-action="open-craving">
+      <span class="tool-icon">${toolIcons.wave}</span>
+      <span class="tool-text"><b>Ride out a craving</b><span>Fifteen minutes, with something to do each step of the way.</span></span>
+      ${chevron}
+    </button>
+
+    <div class="tool-grid">
+      <button class="tool" type="button" data-action="open-breathe">
+        <span class="tool-icon">${toolIcons.breath}</span>
+        <span class="tool-text"><b>Breathe</b><span>One slow minute</span></span>
+      </button>
+      ${cutback ? `<button class="tool" type="button" data-action="open-cap">
+        <span class="tool-icon">${toolIcons.flag}</span>
+        <span class="tool-text"><b>Plan tonight</b><span>${cap ? `No more than ${fmt(cap)}` : 'Pick your number first'}</span></span>
+      </button>` : ''}
+      <button class="tool" type="button" data-action="open-symptoms">
+        <span class="tool-icon">${toolIcons.pulse}</span>
+        <span class="tool-text"><b>Withdrawal signs</b><span>What to watch for</span></span>
+      </button>
+    </div>
+
+    <section class="card block">
+      <h2>Why you're doing this</h2>
+      <textarea class="textarea" id="tk-reasons" maxlength="600" aria-label="Why you're doing this" placeholder="Better sleep. More patience with the kids. Saving for the trip.">${esc(state.settings.reasons)}</textarea>
+      <span class="hint">Shown back to you in the craving timer.</span>
+    </section>
+
+    <section class="card block">
+      <div class="block-head"><h2>Daily reads</h2><span class="tiny">${done.size} of ${DAILY_READS.length} read</span></div>
+      <ul class="read-list">
+        ${DAILY_READS.map((r) => `<li><button type="button" data-action="open-read" data-id="${esc(r.id)}" class="${r.id === read.id ? 'is-today' : ''}">
+          <span class="rd ${done.has(r.id) ? 'done' : ''}">${done.has(r.id) ? tickIcon : ''}</span>
+          <span class="rt">${esc(r.title)}${r.id === read.id ? ' <em>Today</em>' : ''}</span>${chevron}</button></li>`).join('')}
+      </ul>
+    </section>
+
+    <section class="card block">
+      <h2>Talk to someone</h2>
+      <ul class="list-plain support">
+        ${SUPPORT.map((x) => `<li><div><div class="name">${esc(x.name)}</div><div class="detail">${esc(x.detail)}</div></div>
+          ${x.phone ? `<a class="btn btn-sm btn-quiet" href="tel:${x.phone.replace(/\s/g, '')}">${esc(x.phone)}</a>` : `<a class="btn btn-sm btn-quiet" href="${esc(x.url)}" target="_blank" rel="noopener">Open</a>`}</li>`).join('')}
+      </ul>
+      <p class="fineprint">Paceglass offers general information, not medical advice. If you're worried about your drinking or how you feel, talk to your GP.</p>
+    </section>
+  `;
+}
+
 // ---------------------------------------------------------------- render: Settings
 
 function renderSettings() {
@@ -659,38 +1016,26 @@ function renderSettings() {
   const pos = plan ? planPosition(plan, today()) : null;
   $('#view-settings').innerHTML = `
     <header class="page-head">
-      <span class="badge">Settings</span>
+      <p class="eyebrow">Settings</p>
       <h1 id="settings-title">Your goal and data</h1>
     </header>
 
-    ${session.user ? `
+    ${session.memberId ? `
     <section class="card block">
       <h2>Your account</h2>
       <p>Signed in${session.name ? ` as <b>${esc(session.name)}</b>` : ''} with your personal code.</p>
       <p class="small muted" id="sync-status">${esc(syncText())}</p>
       <div class="btn-row">
-        <button class="btn btn-sm btn-quiet" type="button" data-action="sign-out">Sign out</button>
+        <button class="btn btn-sm btn-quiet" type="button" data-action="sync-now">Sync now</button>
+        <button class="btn btn-sm btn-plain" type="button" data-action="sign-out">Sign out</button>
       </div>
     </section>` : cloudEnabled() ? `
     <section class="card block">
       <h2>Your account</h2>
       <p>You're using Paceglass without signing in. Your log is kept on this device only.</p>
-      <p class="small muted">If you have a personal code, sign in to back up your log and use it on other devices. What you've logged so far comes with you.</p>
+      <p class="small muted">If you have a personal code, sign in to back up your log and use it on other devices. What you've logged here is added to your account, not swapped for it.</p>
       <button class="btn btn-sm btn-primary" type="button" data-action="guest-sign-in">Sign in with a code</button>
     </section>` : ''}
-
-    <section class="card block">
-      <h2>Step-down plan</h2>
-      ${plan ? `
-        <p>${pos.status === 'complete' ? 'Complete.' : pos.status === 'upcoming' ? `Starts ${esc(formatShortDay(plan.startDate))}.` : `Step ${pos.index + 1} of ${plan.steps.length}: up to ${pos.step.weekly} a week.`}
-          From ${plan.currentPerWeek} to ${plan.targetPerWeek === 0 ? 'alcohol-free' : `${plan.targetPerWeek} a week`} by ${esc(formatShortDay(planEnd(plan)))}.</p>
-        <div class="btn-row">
-          <button class="btn btn-sm btn-quiet" type="button" data-action="open-plan">Change plan</button>
-          <button class="btn btn-sm btn-danger" type="button" data-action="end-plan">${ui.endPlanArmed ? 'Tap again to end the plan' : 'End plan'}</button>
-        </div>` : `
-        <p class="muted small">Bring your drinking down a little each week, with limits that change as you go. Recommended if you drink a lot now.</p>
-        <button class="btn btn-sm btn-primary" type="button" data-action="open-plan">Build a step-down plan</button>`}
-    </section>
 
     <form class="card settings-group" id="settings-form" autocomplete="off">
       <fieldset class="field">
@@ -698,18 +1043,17 @@ function renderSettings() {
         ${goalOptions(st.goalMode, 'goalMode')}
       </fieldset>
 
+      ${st.goalMode === 'break' ? `
       <div class="field-row">
         <div class="field">
-          <label for="baselinePerWeek">Usual drinks a week</label>
-          <input class="input" id="baselinePerWeek" name="baselinePerWeek" type="number" inputmode="decimal" min="0" step="1" value="${esc(st.baselinePerWeek)}">
-          <span class="hint">Before you started</span>
+          <label for="breakDays">Length of break</label>
+          <div class="input-affix suffix" data-suffix="days"><input class="input" id="breakDays" name="breakDays" type="number" inputmode="numeric" min="1" max="365" step="1" value="${esc(st.breakDays || 30)}"></div>
         </div>
         <div class="field">
-          <label for="costPerDrink">Cost per drink</label>
-          <div class="input-affix" data-prefix="$"><input class="input" id="costPerDrink" name="costPerDrink" type="number" inputmode="decimal" min="0" step="0.5" value="${esc(st.costPerDrink)}"></div>
-          <span class="hint">Per standard drink</span>
+          <label for="breakStart">Break started</label>
+          <input class="input" id="breakStart" name="breakStart" type="date" max="${today()}" value="${esc(st.breakStart || st.startDate)}">
         </div>
-      </div>
+      </div>` : ''}
 
       ${st.goalMode === 'cutback' && !plan ? `
       <div class="field-row three">
@@ -729,18 +1073,24 @@ function renderSettings() {
       <p class="hint">Australian guidelines: no more than 10 a week and no more than 4 on any day.</p>` : ''}
       ${plan ? '<p class="hint">Your limits come from your step-down plan and change each step.</p>' : ''}
 
-      <div class="field">
-        <label for="startDate">Start date</label>
-        <input class="input" id="startDate" name="startDate" type="date" max="${today()}" value="${esc(st.startDate)}">
-      </div>
-
-      <div class="field">
-        <label for="reasons">Why you're doing this</label>
-        <textarea class="textarea" id="reasons" name="reasons" maxlength="600" placeholder="Better sleep. More patience with the kids. Saving for the trip.">${esc(st.reasons)}</textarea>
-        <span class="hint">Shown back to you when you open the craving timer.</span>
+      <div class="field-row">
+        <div class="field">
+          <label for="baselinePerWeek">Usual drinks a week</label>
+          <input class="input" id="baselinePerWeek" name="baselinePerWeek" type="number" inputmode="decimal" min="0" step="1" value="${esc(st.baselinePerWeek)}">
+          <span class="hint">Before you started</span>
+        </div>
+        <div class="field">
+          <label for="costPerDrink">Cost per drink</label>
+          <div class="input-affix" data-prefix="$"><input class="input" id="costPerDrink" name="costPerDrink" type="number" inputmode="decimal" min="0" step="0.5" value="${esc(st.costPerDrink)}"></div>
+          <span class="hint">Per standard drink</span>
+        </div>
       </div>
 
       <div class="field-row">
+        <div class="field">
+          <label for="startDate">Start date</label>
+          <input class="input" id="startDate" name="startDate" type="date" max="${today()}" value="${esc(st.startDate)}">
+        </div>
         <div class="field">
           <label for="weekStartsOn">Weeks start on</label>
           <select class="select" id="weekStartsOn" name="weekStartsOn">
@@ -748,34 +1098,64 @@ function renderSettings() {
             <option value="0" ${st.weekStartsOn == 0 ? 'selected' : ''}>Sunday</option>
           </select>
         </div>
-        <div class="field">
-          <label for="theme">Appearance</label>
-          <select class="select" id="theme" name="theme">
-            <option value="system" ${!st.theme || st.theme === 'system' ? 'selected' : ''}>Match device</option>
-            <option value="light" ${st.theme === 'light' ? 'selected' : ''}>Light</option>
-            <option value="dark" ${st.theme === 'dark' ? 'selected' : ''}>Dark</option>
-          </select>
-        </div>
+      </div>
+
+      <div class="field">
+        <label for="theme">Appearance</label>
+        <select class="select" id="theme" name="theme">
+          <option value="system" ${!st.theme || st.theme === 'system' ? 'selected' : ''}>Match device</option>
+          <option value="light" ${st.theme === 'light' ? 'selected' : ''}>Light</option>
+          <option value="dark" ${st.theme === 'dark' ? 'selected' : ''}>Dark</option>
+        </select>
       </div>
     </form>
 
     <section class="card block">
+      <h2>Step-down plan</h2>
+      ${plan ? `
+        <p>${pos.status === 'complete' ? 'Complete.' : pos.status === 'upcoming' ? `Starts ${esc(formatShortDay(plan.startDate))}.` : `Step ${pos.index + 1} of ${plan.steps.length}: up to ${pos.step.weekly} a week.`}
+          From ${plan.currentPerWeek} to ${plan.targetPerWeek === 0 ? 'alcohol-free' : `${plan.targetPerWeek} a week`} by ${esc(formatShortDay(planEnd(plan)))}.</p>
+        <div class="btn-row">
+          <button class="btn btn-sm btn-quiet" type="button" data-action="open-plan">Change plan</button>
+          <button class="btn btn-sm btn-danger" type="button" data-action="end-plan">${ui.endPlanArmed ? 'Tap again to end the plan' : 'End plan'}</button>
+        </div>` : `
+        <p class="muted small">Bring your drinking down a little each week, with limits that change as you go. Recommended if you drink a lot now.</p>
+        <button class="btn btn-sm btn-primary" type="button" data-action="open-plan">Build a step-down plan</button>`}
+    </section>
+
+    <section class="card block">
+      <h2>Daily reminder</h2>
+      <p class="muted small">A nudge to fill in the day, at a time you choose. Paceglass adds a repeating event with an alert to your phone's calendar, so it works without the app being open and nothing is sent anywhere.</p>
+      <div class="field-row">
+        <div class="field">
+          <label for="reminderTime">Remind me at</label>
+          <input class="input" id="reminderTime" type="time" value="${esc(st.reminderTime || '20:00')}">
+        </div>
+        <div class="field field-end">
+          <button class="btn btn-quiet" type="button" data-action="add-reminder">Add to my calendar</button>
+        </div>
+      </div>
+      <p class="hint">To change the time or stop it later, edit or delete the "Paceglass: fill in today" event in your calendar.</p>
+    </section>
+
+    <section class="card block">
       <h2>Your data</h2>
-      <p class="muted small">${session.user
-        ? 'Your log is saved to your account, so it\'s backed up and you can sign in on another device. Paceglass doesn\'t show it to anyone else, including admins. You can also save a copy as a file.'
+      <p class="muted small">${session.memberId
+        ? 'Your log is saved to your account, so it\'s backed up and you can sign in on another device. The admin console doesn\'t show anyone\'s log. Your code opens it, so keep the code to yourself, the same as a password. You can also save a copy as a file.'
         : 'Everything stays on this device. Nothing is sent anywhere. Save a backup now and then, especially before changing phones or clearing your browser.'}</p>
       <div class="btn-row">
         <button class="btn btn-sm btn-quiet" type="button" data-action="export">Save a backup</button>
         <label class="btn btn-sm btn-quiet" for="import-file">Restore a backup</label>
         <input id="import-file" type="file" accept="application/json,.json" class="visually-hidden">
       </div>
-      <button class="btn btn-sm btn-danger" type="button" data-action="delete-all">${ui.deleteArmed ? 'Tap again to delete everything' : 'Delete all data'}</button>
+      <button class="btn btn-sm btn-danger" type="button" data-action="delete-all">Delete all data</button>
     </section>
 
     <section class="block about">
       <h2>About</h2>
       <p class="small muted">A standard drink in Australia is 10 grams of alcohol. The Australian guidelines recommend no more than 10 standard drinks a week and no more than 4 on any one day to reduce the risk of harm.</p>
-      <p class="fineprint">Paceglass is a prototype and offers general information, not medical advice. The pace note is not a blood alcohol estimate. Never use it to decide whether you're safe to drive. Version 0.5.0.</p>
+      <p class="small muted">A Paceglass day runs from 4 am to 4 am, so a late night counts as one day.</p>
+      <p class="fineprint">Paceglass is a prototype and offers general information, not medical advice. The pace note is not a blood alcohol estimate. Never use it to decide whether you're safe to drive. Version ${APP_VERSION}.</p>
       <a class="admin-link" href="admin.html">Admin console</a>
     </section>
   `;
@@ -784,7 +1164,7 @@ function renderSettings() {
 function goalOptions(current, name) {
   const opts = [
     ['cutback', 'Cut back', 'Drink less, with limits or a step-down plan'],
-    ['break', 'Take a break', 'A stretch alcohol-free, like a dry month'],
+    ['break', 'Take a break', 'A set stretch alcohol-free, like a dry month'],
     ['stop', 'Stop drinking', 'Go alcohol-free for good'],
   ];
   return `<div class="segmented">${opts.map(([v, title, sub]) => `
@@ -817,6 +1197,7 @@ function renderDaySheet() {
   const entries = day?.entries || [];
   const manual = day?.manual || 0;
   const lim = limitsOn(state, key);
+  const af = isAlcoholFree(day);
   $('#sheet-day').innerHTML = `
     <div class="sheet-inner">
       ${sheetHead('sheet-day', 'day-title', key === today() ? 'Today' : formatShortDay(key))}
@@ -825,13 +1206,13 @@ function renderDaySheet() {
         <div class="stepper-val">
           <label class="visually-hidden" for="day-total">Standard drinks</label>
           <input id="day-total" class="n num" type="number" inputmode="decimal" min="0" step="0.1" value="${isLogged(day) ? fmt(total) : ''}" placeholder="–">
-          <span class="u">standard drinks${lim.daily > 0 ? `, limit ${lim.daily}` : ''}</span>
+          <span class="u">standard drinks${lim.daily > 0 ? `, limit ${fmt(lim.daily)}` : ''}</span>
         </div>
         <button type="button" data-action="day-step" data-step="1" aria-label="One more">+</button>
       </div>
 
-      <button class="btn ${isLogged(day) && total === 0 ? 'btn-primary' : 'btn-quiet'} btn-block" type="button" data-action="mark-af" data-key="${key}">
-        ${isLogged(day) && total === 0 ? 'Alcohol-free day' : 'Mark as alcohol-free'}</button>
+      <button class="btn ${af ? 'btn-af' : 'btn-quiet'} btn-block" type="button" data-action="mark-af" data-key="${key}" ${af ? 'aria-pressed="true"' : ''}>
+        ${af ? `${tickIcon} Alcohol-free day` : 'Mark as alcohol-free'}</button>
 
       <div class="block">
         <h3 class="small">Add a drink</h3>
@@ -847,13 +1228,15 @@ function renderDaySheet() {
         ${manual ? `<li><time></time><span>Changed by hand</span><span class="std">${manual > 0 ? '+' : ''}${fmt(manual)}</span><span></span></li>` : ''}
       </ul>` : ''}
 
+      ${dailyCheckinCard(key, { inSheet: true })}
+
       <div class="field">
         <label for="day-note">Note</label>
         <textarea class="textarea" id="day-note" maxlength="500" placeholder="How did the day go? What helped?">${esc(day?.note || '')}</textarea>
       </div>
 
       <div class="btn-row">
-        ${isLogged(day) ? `<button class="btn btn-plain" type="button" data-action="clear-day" data-key="${key}">Clear this day</button>` : ''}
+        ${day ? `<button class="btn btn-plain" type="button" data-action="clear-day" data-key="${key}">Clear this day</button>` : ''}
         <button class="btn btn-primary" type="button" data-action="close-sheet" data-id="sheet-day">Done</button>
       </div>
     </div>`;
@@ -1173,11 +1556,14 @@ function renderSymptomsSheet() {
       <div class="block">
         <h3>Milder symptoms</h3>
         ${list(MILD_WITHDRAWAL_SIGNS)}
-        <p>These usually mean the plan is moving faster than your body can keep up with. The advice is to go back up to the last level that felt OK, hold there for a week, then come down more slowly, about 10% a week.</p>
+        <p>${plan
+          ? 'These usually mean the plan is moving faster than your body can keep up with. The advice is to go back up to the last level that felt OK, hold there for a week, then come down more slowly, about 10% a week.'
+          : 'These can start within hours of your last drink if your body is used to alcohol. They usually mean you have cut down faster than your body can keep up with. Coming down a step at a time is safer than stopping suddenly.'}</p>
       </div>
       ${plan && pos?.status === 'active' ? `
         <button class="btn btn-primary btn-block" type="button" data-action="slow-plan">Slow my plan down</button>
         <p class="tiny">This step goes back to ${backTo} a week for a week, then the plan continues at the gentle pace.</p>` : ''}
+      ${plan ? '' : '<button class="btn btn-quiet btn-block" type="button" data-action="open-plan">Build a step-down plan</button>'}
       <p class="small">Talk to your GP as well. They can help, and some people need medication to cut down safely. National Alcohol and Other Drug Hotline: <a href="tel:1800250015">1800 250 015</a>, free and 24/7.</p>
     </div>`;
 }
@@ -1200,23 +1586,41 @@ function renderCravingSheet() {
         <span class="time num" id="crave-time" role="timer" aria-live="off">15:00</span>
       </div>
       <p class="craving-tip" id="crave-tip" aria-live="polite">${esc(CRAVING_TIPS[0])}</p>
-      <button class="btn btn-primary btn-block" type="button" data-action="crave-toggle" id="crave-btn">Start 15 minutes</button>
+      <div class="btn-row">
+        <button class="btn btn-primary" type="button" data-action="crave-toggle" id="crave-btn">Start 15 minutes</button>
+        <button class="btn btn-quiet" type="button" data-action="crave-passed" id="crave-passed" hidden>It's passed</button>
+      </div>
+      <button class="btn btn-plain btn-block" type="button" data-action="open-breathe">Breathe for a minute first</button>
       ${reasons ? `<div><h3 class="small">Your reasons</h3><p class="reasons-quote">${esc(reasons)}</p></div>` : ''}
       <p class="small muted">Need to talk to someone? The National Alcohol and Other Drug Hotline is free and open 24/7: <a href="tel:1800250015">1800 250 015</a>.</p>
+      <p class="small muted">Shaky, sweaty or feeling sick as well? It might be withdrawal rather than a craving. <button class="inline-link" type="button" data-action="open-symptoms">Check the signs</button>.</p>
     </div>`;
+}
+
+function stopCravingTimer() {
+  if (cravingTimer) clearInterval(cravingTimer.id);
+  cravingTimer = null;
+}
+
+/** Count a craving that passed without a drink. It shows up in Milestones. */
+function recordCravingRidden() {
+  addCravingRidden(state, today());
+  commit();
 }
 
 function toggleCraving() {
   const btn = $('#crave-btn');
+  const passed = $('#crave-passed');
   if (cravingTimer) {
-    clearInterval(cravingTimer.id);
-    cravingTimer = null;
+    stopCravingTimer();
     btn.textContent = 'Start 15 minutes';
+    passed.hidden = true;
     return;
   }
   const end = Date.now() + CRAVING_SECS * 1000;
   let tipI = 0;
   btn.textContent = 'Stop';
+  passed.hidden = false;
   const tick = () => {
     const left = Math.max(0, Math.round((end - Date.now()) / 1000));
     const el = $('#crave-time');
@@ -1226,14 +1630,132 @@ function toggleCraving() {
     const want = Math.floor((CRAVING_SECS - left) / 45) % CRAVING_TIPS.length;
     if (want !== tipI) { tipI = want; $('#crave-tip').textContent = CRAVING_TIPS[tipI]; }
     if (left === 0) {
-      clearInterval(cravingTimer.id);
-      cravingTimer = null;
+      stopCravingTimer();
       btn.textContent = 'Start again';
+      passed.hidden = true;
       $('#crave-tip').textContent = 'Fifteen minutes done. How strong is the urge now? Whatever you decide, you gave yourself space to choose.';
+      recordCravingRidden();
     }
   };
   cravingTimer = { id: setInterval(tick, 1000) };
   tick();
+}
+
+// ---- one-minute breathing
+
+let breathe = null;
+const BREATHS = 6;
+
+function renderBreatheSheet() {
+  $('#sheet-breathe').innerHTML = `
+    <div class="sheet-inner">
+      ${sheetHead('sheet-breathe', 'breathe-title', 'Breathe')}
+      <p class="muted small">Six slow breaths: in through your nose for 4, out through your mouth for 6. A longer out-breath helps your body settle.</p>
+      <div class="breathe"><div class="breathe-orb" id="breathe-orb"></div><span class="breathe-word" id="breathe-word" aria-live="polite">Ready</span></div>
+      <p class="status" id="breathe-count">About one minute</p>
+      <button class="btn btn-primary btn-block" type="button" data-action="breathe-toggle" id="breathe-btn">Start</button>
+    </div>`;
+}
+
+function stopBreathe() {
+  if (breathe) clearTimeout(breathe.timer);
+  breathe = null;
+}
+
+function toggleBreathe() {
+  const orb = $('#breathe-orb'), word = $('#breathe-word'), count = $('#breathe-count'), btn = $('#breathe-btn');
+  if (breathe) {
+    stopBreathe();
+    orb.className = 'breathe-orb';
+    word.textContent = 'Ready';
+    count.textContent = 'About one minute';
+    btn.textContent = 'Start';
+    return;
+  }
+  btn.textContent = 'Stop';
+  breathe = { n: 0, timer: null };
+  const step = (phase) => {
+    if (!breathe || !$('#breathe-orb')) return;
+    if (phase === 'in') {
+      if (breathe.n >= BREATHS) {
+        stopBreathe();
+        orb.className = 'breathe-orb';
+        word.textContent = 'Done';
+        count.textContent = 'Notice how you feel now.';
+        btn.textContent = 'Go again';
+        return;
+      }
+      breathe.n++;
+      orb.className = 'breathe-orb in';
+      word.textContent = 'Breathe in';
+      count.textContent = `Breath ${breathe.n} of ${BREATHS}`;
+      breathe.timer = setTimeout(() => step('out'), 4000);
+    } else {
+      orb.className = 'breathe-orb out';
+      word.textContent = 'Breathe out';
+      breathe.timer = setTimeout(() => step('in'), 6000);
+    }
+  };
+  step('in');
+}
+
+// ---- tonight's plan
+
+function capMax() {
+  return Math.max(1, Math.floor(limitsOn(state, today()).daily || 4));
+}
+
+function renderCapSheet() {
+  const t = today();
+  const lim = limitsOn(state, t);
+  const total = dayTotal(state.days[t]);
+  const existing = Number(state.days[t]?.cap) || 0;
+  $('#sheet-cap').innerHTML = `
+    <div class="sheet-inner">
+      ${sheetHead('sheet-cap', 'cap-title', 'Plan tonight')}
+      <p class="muted small">Choosing your number before the first drink is easier than choosing it after the third. The glass shows a line at your plan, and Paceglass tells you when you reach it.</p>
+      <div class="stepper">
+        <button type="button" data-action="cap-step" data-step="-1" aria-label="One fewer">−</button>
+        <div class="stepper-val"><span class="n num" id="cap-n">${fmt(ui.capDraft)}</span><span class="u">standard ${s(ui.capDraft, 'drink')} at most</span></div>
+        <button type="button" data-action="cap-step" data-step="1" aria-label="One more">+</button>
+      </div>
+      <p class="tiny">Today's limit is ${fmt(lim.daily)}.${total > 0 ? ` You've had ${fmt(total)} so far.` : ''}</p>
+      <div class="btn-row">
+        ${existing ? '<button class="btn btn-plain" type="button" data-action="cap-clear">Remove plan</button>' : ''}
+        <button class="btn btn-primary" type="button" data-action="cap-save">${existing ? 'Update plan' : 'Set tonight\'s plan'}</button>
+      </div>
+    </div>`;
+}
+
+// ---- daily read
+
+function renderReadSheet(id) {
+  const read = DAILY_READS.find((r) => r.id === id) || todaysRead();
+  const done = (state.settings.readsDone || []).includes(read.id);
+  $('#sheet-read').innerHTML = `
+    <div class="sheet-inner read-sheet">
+      ${sheetHead('sheet-read', 'read-title', read.title)}
+      ${read.body.map((p) => `<p>${esc(p)}</p>`).join('')}
+      <div class="try-box"><span class="badge teal">Try this</span><p>${esc(read.tryThis)}</p></div>
+      <button class="btn btn-primary btn-block" type="button" data-action="read-done" data-id="${esc(read.id)}">${done ? 'Close' : 'Done'}</button>
+    </div>`;
+}
+
+// ---- confirm sheet (used before anything that replaces or removes data)
+
+function confirmSheet({ title, body, confirmLabel, cancelLabel = 'Cancel', danger = false, onConfirm }) {
+  ui.confirm = onConfirm;
+  $('#sheet-confirm').innerHTML = `
+    <div class="sheet-inner">
+      <div class="sheet-grab" aria-hidden="true"></div>
+      <h2 id="confirm-title">${esc(title)}</h2>
+      <p>${esc(body)}</p>
+      <div class="btn-row">
+        <button class="btn btn-quiet" type="button" data-action="close-sheet" data-id="sheet-confirm">${esc(cancelLabel)}</button>
+        <button class="btn ${danger ? 'btn-danger-solid' : 'btn-primary'}" type="button" data-action="confirm-yes">${esc(confirmLabel)}</button>
+      </div>
+    </div>`;
+  openSheet('sheet-confirm');
 }
 
 // ---------------------------------------------------------------- onboarding
@@ -1247,7 +1769,7 @@ function renderOnboarding() {
     body = `
       <div class="onboard-mark">${glassSVG({ kind: 'drink', level: 0.45 })}</div>
       <h2 id="onboard-title">Welcome to Paceglass</h2>
-      <p class="muted">Log your drinks as you go, see your month at a glance, and learn what changes when you drink less. ${session.user ? 'Your log is private to your account.' : 'Everything stays on this phone.'}</p>
+      <p class="muted">Log your drinks as you go, see your month at a glance, and learn what changes when you drink less.</p>
       <fieldset class="field">
         <legend class="label">What are you aiming for?</legend>
         ${goalOptions(st.goalMode, 'ob-goal')}
@@ -1270,7 +1792,13 @@ function renderOnboarding() {
         <div class="field"><label for="ob-af">AF days</label>
           <input class="input" id="ob-af" type="number" inputmode="numeric" min="0" max="7" step="1" value="${esc(st.afDaysPerWeek)}"></div>
       </div>
-      <p class="hint">Your goal. The Australian guidelines are no more than 10 a week and no more than 4 on any day.</p>` : ''}`;
+      <p class="hint">Your goal. The Australian guidelines are no more than 10 a week and no more than 4 on any day.</p>` : ''}
+      ${st.goalMode === 'break' ? `
+      <div class="field">
+        <label for="ob-break">How long a break?</label>
+        <div class="input-affix suffix" data-suffix="days"><input class="input" id="ob-break" type="number" inputmode="numeric" min="1" max="365" step="1" value="${esc(st.breakDays || 30)}"></div>
+        <span class="hint">You'll see a day count and a finish line. You can change it later.</span>
+      </div>` : ''}`;
   } else {
     body = `
       <h2 id="onboard-title">Almost done</h2>
@@ -1283,7 +1811,10 @@ function renderOnboarding() {
         <label for="ob-reasons">Why are you doing this? (optional)</label>
         <textarea class="textarea" id="ob-reasons" maxlength="600" placeholder="Better sleep. More patience with the kids. Saving for the trip.">${esc(st.reasons)}</textarea>
       </div>
-      ${needsWithdrawalCaution(state) ? cautionBlock() : ''}
+      ${cautionBlock(withdrawalCaution(state), { buttons: false })}
+      <div class="secure-note"><b>Your log is private.</b> ${session.memberId
+        ? 'It\'s kept on this device and in your Paceglass account. Your code opens it, so keep the code to yourself.'
+        : 'It stays on this device. Nothing is sent anywhere unless you sign in with a code later.'}</div>
       <p class="fineprint">Paceglass offers general information, not medical advice.</p>`;
   }
   $('#sheet-onboarding').innerHTML = `
@@ -1313,6 +1844,7 @@ function readOnboardingStep() {
       weeklyLimit: num('ob-weekly', st.weeklyLimit),
       dailyLimit: num('ob-daily', st.dailyLimit),
       afDaysPerWeek: Math.min(7, num('ob-af', st.afDaysPerWeek)),
+      breakDays: Math.max(1, Math.min(365, Math.round(num('ob-break', st.breakDays || 30)))),
     });
   } else {
     updateSettings(state, {
@@ -1328,6 +1860,9 @@ function applyGoalMode(mode) {
     Object.assign(patch, { weeklyLimit: 10, dailyLimit: 4, afDaysPerWeek: 3 });
   } else if (mode !== 'cutback') {
     Object.assign(patch, { afDaysPerWeek: 7 });
+  }
+  if (mode === 'break' && (state.settings.goalMode !== 'break' || !state.settings.breakStart)) {
+    Object.assign(patch, { breakStart: today(), breakDays: state.settings.breakDays || 30 });
   }
   updateSettings(state, patch);
 }
@@ -1346,6 +1881,7 @@ function pour() {
   if (!btn) { commit(); return; }
   const ref = glassRef(t);
   setGlassLevel($('.pour .glass-svg'), total / ref, total > ref ? 'over' : 'drink');
+  $('.hero')?.classList.toggle('is-over', total > ref);
   btn.classList.remove('rippling'); void btn.offsetWidth; btn.classList.add('rippling');
   if (navigator.vibrate) navigator.vibrate(12);
   $('#today-total').textContent = fmt(total);
@@ -1353,18 +1889,17 @@ function pour() {
 
   toast(`Added ${drinkName(p)} (${fmt(p.std)})`, 'Undo', () => {
     removeEntry(state, t, entry.id);
-    if (!state.days[t].entries.length && !state.days[t].manual && !state.days[t].note) clearDay(state, t);
     commit();
   });
 }
 
 function setTab(tab) {
-  ui.tab = tab;
+  ui.tab = TABS.includes(tab) ? tab : 'today';
+  tab = ui.tab;
   document.querySelectorAll('.tabbar button').forEach((b) => {
     if (b.dataset.tab === tab) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
   });
   document.querySelectorAll('.view').forEach((v) => { v.hidden = v.id !== `view-${tab}`; });
-  ui.deleteArmed = false;
   ui.endPlanArmed = false;
   ui.editingDrinks = false;
   ui.resetDrinksArmed = false;
@@ -1463,9 +1998,7 @@ document.addEventListener('click', (ev) => {
       commit();
       if (ui.editingDay) renderDaySheet();
       if (removed) toast(`Removed ${drinkName(removed)}`, 'Undo', () => {
-        state.days[key] ||= { entries: [], manual: 0, note: '', logged: true };
-        state.days[key].entries.push(removed);
-        state.days[key].entries.sort((a, b) => a.t.localeCompare(b.t));
+        restoreEntry(state, key, removed);
         commit(); if (ui.editingDay) renderDaySheet();
       });
       return;
@@ -1481,6 +2014,86 @@ document.addEventListener('click', (ev) => {
       setTab('calendar');
       return editDay(key);
     case 'goto-insights': return setTab('insights');
+    case 'goto-calendar': return setTab('calendar');
+    case 'goto-toolkit': return setTab('toolkit');
+    case 'set-mood':
+    case 'set-crave': {
+      const v = Number(el.dataset.v);
+      const cur = state.days[key];
+      if (action === 'set-mood') setCheckin(state, key, { mood: cur?.mood === v ? null : v });
+      else setCheckin(state, key, { crave: cur?.crave === v ? null : v });
+      commit();
+      if (ui.editingDay) renderDaySheet();
+      return;
+    }
+    case 'open-cap':
+      ui.capDraft = Number(state.days[today()]?.cap) || Math.min(2, capMax());
+      renderCapSheet(); openSheet('sheet-cap');
+      return;
+    case 'cap-step':
+      ui.capDraft = Math.max(1, Math.min(capMax(), Math.round(ui.capDraft) + Number(el.dataset.step)));
+      renderCapSheet();
+      return;
+    case 'cap-save':
+      setCap(state, today(), ui.capDraft);
+      commit();
+      closeSheet('sheet-cap');
+      toast(`Tonight's plan: no more than ${fmt(ui.capDraft)}`);
+      return;
+    case 'cap-clear':
+      setCap(state, today(), 0);
+      commit();
+      closeSheet('sheet-cap');
+      return;
+    case 'open-read':
+      renderReadSheet(id); openSheet('sheet-read');
+      return;
+    case 'read-done': {
+      const done = state.settings.readsDone || [];
+      if (!done.includes(id)) { updateSettings(state, { readsDone: [...done, id] }); persist(); }
+      closeSheet('sheet-read');
+      return;
+    }
+    case 'open-breathe':
+      renderBreatheSheet(); openSheet('sheet-breathe');
+      return;
+    case 'breathe-toggle': return toggleBreathe();
+    case 'crave-passed': {
+      stopCravingTimer();
+      recordCravingRidden();
+      closeSheet('sheet-craving');
+      const n = milestones(state, today()).values.cravings;
+      toast(n === 1 ? 'That\'s a craving ridden out.' : `That's ${n} cravings ridden out.`);
+      return;
+    }
+    case 'milestones-seen':
+      updateSettings(state, { milestonesSeen: milestones(state, today()).reached.map((m) => m.id) });
+      return commit();
+    case 'review-seen':
+      updateSettings(state, { reviewSeen: key });
+      return commit();
+    case 'break-extend':
+      updateSettings(state, { breakDays: (Number(state.settings.breakDays) || 30) * 2 });
+      commit();
+      toast('Break extended. Keep going.');
+      return;
+    case 'break-to-cutback':
+      applyGoalMode('cutback');
+      commit();
+      toast('Now tracking against 10 a week and 4 a day. Change these in Settings.');
+      return;
+    case 'add-reminder': return addReminder();
+    case 'sync-now':
+      setSync('saving');
+      syncNow().then((ok) => toast(ok ? 'Your log is saved to your account.' : 'Couldn\'t reach your account. It will keep trying.'));
+      return;
+    case 'confirm-yes': {
+      const fn = ui.confirm;
+      ui.confirm = null;
+      closeSheet('sheet-confirm');
+      if (fn) fn();
+      return;
+    }
     case 'edit-day': return editDay(key);
     case 'day-step': {
       const k = ui.editingDay;
@@ -1558,13 +2171,23 @@ document.addEventListener('click', (ev) => {
       toast('Backup saved');
       return;
     case 'delete-all':
-      if (!ui.deleteArmed) { ui.deleteArmed = true; renderSettings(); return; }
-      state = createState();
-      persist();
-      ui.deleteArmed = false;
-      ui.onboardStep = 0;
-      render();
-      renderOnboarding(); openSheet('sheet-onboarding');
+      confirmSheet({
+        title: 'Delete all your data?',
+        body: session.memberId
+          ? 'This removes every day, note and setting from this device and from your account. It can\'t be undone. Save a backup first if you might want it back.'
+          : 'This removes every day, note and setting from this device. It can\'t be undone. Save a backup first if you might want it back.',
+        confirmLabel: 'Delete everything',
+        danger: true,
+        onConfirm: async () => {
+          // Bring in anything the account has that this device hasn't seen, so those days are cleared too.
+          if (session.memberId) await Promise.race([syncNow(), new Promise((r) => setTimeout(r, 5000))]);
+          state = wipedState(state);
+          persist();
+          ui.onboardStep = 0;
+          render();
+          renderOnboarding(); openSheet('sheet-onboarding');
+        },
+      });
       return;
     case 'ob-next':
       readOnboardingStep();
@@ -1614,6 +2237,7 @@ document.addEventListener('input', (ev) => {
     return;
   }
   if (t.id === 'day-note') { setNote(state, ui.editingDay, t.value); persist(); return; }
+  if (t.id === 'tk-reasons') { updateSettings(state, { reasons: t.value }); persist(); return; }
   if (t.closest('#custom-form')) {
     const f = t.closest('#custom-form');
     $('#c-std').textContent = fmt(standardDrinks(f.ml.value, f.abv.value));
@@ -1638,15 +2262,21 @@ document.addEventListener('input', (ev) => {
 document.addEventListener('change', (ev) => {
   const t = ev.target;
   if (t.id === 'day-total') { renderDaySheet(); return; }
-  if (t.id === 'import-file') return importFile(t.files?.[0]);
+  if (t.id === 'import-file') { const file = t.files?.[0]; t.value = ''; return importFile(file); }
+  if (t.id === 'reminderTime') { if (parseTime(t.value)) { updateSettings(state, { reminderTime: t.value }); persist(); } return; }
   const pf = t.closest('#plan-form');
   if (pf) { readPlanForm(pf); refreshPlanForm(pf); return; }
   const form = t.closest('#settings-form');
   if (!form) return;
   const name = t.name;
   if (name === 'goalMode') { applyGoalMode(t.value); commit(); renderSettings(); return; }
-  if (name === 'reasons' || name === 'startDate' || name === 'theme') {
-    if (name === 'startDate' && !t.value) return;
+  if (name === 'breakDays') {
+    const n = Math.round(parseFloat(t.value));
+    if (Number.isFinite(n) && n >= 1) { updateSettings(state, { breakDays: Math.min(365, n) }); persist(); }
+    return;
+  }
+  if (name === 'reasons' || name === 'startDate' || name === 'breakStart' || name === 'theme') {
+    if ((name === 'startDate' || name === 'breakStart') && !t.value) return;
     updateSettings(state, { [name]: t.value });
     if (name === 'theme') applyTheme();
     return commit();
@@ -1729,28 +2359,66 @@ document.addEventListener('submit', (ev) => {
 
 async function importFile(file) {
   if (!file) return;
+  let imported;
   try {
-    state = importJSON(await file.text());
-    state.settings.onboarded = true;
-    commit();
-    toast('Backup restored');
+    imported = importJSON(await file.text());
   } catch (e) {
     toast(e.message || 'That file could not be read.');
+    return;
   }
+  const n = Object.keys(imported.days).length;
+  confirmSheet({
+    title: 'Replace your log with this backup?',
+    body: `The backup has ${n} ${s(n, 'day')}. It replaces everything in Paceglass now, including days that aren't in the backup. This can't be undone.`,
+    confirmLabel: 'Restore backup',
+    danger: true,
+    onConfirm: () => {
+      state = replacedState(state, imported);
+      state.settings.onboarded = true;
+      commit();
+      applyTheme();
+      toast('Backup restored');
+    },
+  });
+}
+
+/** Make the calendar file for the daily reminder and hand it to the phone. */
+async function addReminder() {
+  const time = parseTime($('#reminderTime')?.value) ? $('#reminderTime').value : state.settings.reminderTime || '20:00';
+  updateSettings(state, { reminderTime: time });
+  persist();
+  const url = location.href.split(/[?#]/)[0].replace(/index\.html$/, '');
+  const ics = reminderICS({ time, url });
+  const file = new File([ics], 'paceglass-reminder.ics', { type: 'text/calendar' });
+  try {
+    // On phones the share sheet offers "Add to Calendar" directly.
+    if (navigator.canShare?.({ files: [file] }) && matchMedia('(pointer: coarse)').matches) {
+      await navigator.share({ files: [file], title: 'Paceglass reminder' });
+      return;
+    }
+  } catch (err) {
+    if (err?.name === 'AbortError') return;
+  }
+  const href = URL.createObjectURL(file);
+  const a = Object.assign(document.createElement('a'), { href, download: 'paceglass-reminder.ics' });
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(href), 1000);
+  toast(`Open the file to add a ${formatReminderTime(time)} reminder to your calendar`);
 }
 
 // Closing a sheet: tidy up and re-render behind it.
 document.querySelectorAll('dialog.sheet').forEach((d) => {
   d.addEventListener('close', () => {
     if (d.id === 'sheet-day') ui.editingDay = null;
-    if (d.id === 'sheet-craving' && cravingTimer) { clearInterval(cravingTimer.id); cravingTimer = null; }
+    if (d.id === 'sheet-craving') stopCravingTimer();
+    if (d.id === 'sheet-breathe') stopBreathe();
     if (d.id === 'sheet-onboarding' && !state.settings.onboarded) {
       updateSettings(state, { onboarded: true }); persist();
     }
     render();
   });
   // Tap on the backdrop closes the sheet.
-  d.addEventListener('click', (ev) => { if (ev.target === d && d.id !== 'sheet-onboarding') d.close(); });
+  d.addEventListener('click', (ev) => { if (ev.target === d && d.id !== 'sheet-onboarding' && d.id !== 'sheet-confirm') d.close(); });
 });
 
 // ---------------------------------------------------------------- boot
@@ -1765,6 +2433,7 @@ function render() {
   if (ui.tab === 'today') renderToday();
   if (ui.tab === 'calendar') renderCalendar();
   if (ui.tab === 'insights') renderInsights();
+  if (ui.tab === 'toolkit' && document.activeElement?.id !== 'tk-reasons') renderToolkit();
   if (ui.tab === 'settings' && !document.activeElement?.closest?.('#settings-form')) renderSettings();
 }
 
@@ -1777,19 +2446,28 @@ setInterval(() => {
   }
 }, 30000);
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { flushCloudSave(); return; }
-  if (document.querySelector('dialog[open]') || document.body.classList.contains('gated')) return;
-  if (session.user && session.backend) { pullRemote(); return; }
+  if (document.hidden) { if (session.memberId && session.dirty) syncNow(); return; }
+  if (document.body.classList.contains('gated')) return;
+  if (session.memberId) { syncNow(); return; } // picks up anything logged on another device
+  if (document.querySelector('dialog[open]')) return;
   state = load(undefined, new Date(), session.storageKey);
   render();
 });
 
 // ---------------------------------------------------------------- accounts and cloud saving
+//
+// The copy on this device is the one the app works from. When signed in, each sync round
+// downloads the account's copy, merges the two day by day (js/sync.js) and uploads the result.
+// Three rules keep a log from being lost:
+//   1. Nothing is uploaded until the account's copy has been downloaded and merged.
+//   2. A device with nothing on it never opens an empty log when the download fails.
+//   3. Signing out keeps the device copy if it holds changes that haven't been uploaded.
 
 function syncText() {
-  if (session.offline) return 'Offline. Changes are kept on this device and will sync next time you open Paceglass online.';
+  if (session.sync === 'offline' || session.offline) return 'Offline. Changes are kept on this device and will be saved to your account when you\'re back online.';
   if (session.sync === 'saving') return 'Saving to your account…';
-  if (session.sync === 'error') return 'Couldn\'t save to your account just now. Your changes are safe on this device and will be retried.';
+  if (session.sync === 'error') return 'Couldn\'t reach your account just now. Your changes are safe on this device and will be retried.';
+  if (session.dirty) return 'Changes are waiting to be saved to your account.';
   return 'Your log is saved to your account.';
 }
 
@@ -1797,45 +2475,99 @@ function setSync(status) {
   session.sync = status;
   const el = document.getElementById('sync-status');
   if (el) el.textContent = syncText();
+  const dot = document.getElementById('sync-dot');
+  if (dot) {
+    const show = Boolean(session.memberId) && (status === 'error' || status === 'offline');
+    dot.hidden = !show;
+    dot.title = show ? syncText() : '';
+  }
 }
 
-function scheduleCloudSave(delay = 1200) {
-  if (!session.memberId || !session.backend || session.offline) return;
+const dirtyKey = (memberId) => `paceglass:unsynced:${memberId}`;
+
+function setDirty(on) {
+  session.dirty = on;
+  if (!session.memberId) return;
+  try {
+    if (on) localStorage.setItem(dirtyKey(session.memberId), '1');
+    else localStorage.removeItem(dirtyKey(session.memberId));
+  } catch { /* ignore */ }
+}
+
+function wasDirty(memberId) {
+  try { return localStorage.getItem(dirtyKey(memberId)) === '1'; } catch { return false; }
+}
+
+function scheduleSync(delay = 1200) {
+  if (!session.memberId) return;
   clearTimeout(session.saveTimer);
-  setSync('saving');
-  session.saveTimer = setTimeout(cloudSaveNow, delay);
+  if (session.backend && !session.offline) setSync('saving');
+  session.saveTimer = setTimeout(() => { syncNow(); }, delay);
 }
 
-function cloudSaveNow() {
+/** Re-render after a sync brought in changes, without yanking a field someone is typing in. */
+function softRender() {
+  applyTheme();
+  if (document.activeElement?.matches?.('input, textarea, select')) return;
+  render();
+  if (ui.editingDay && $('#sheet-day').open) renderDaySheet();
+}
+
+/**
+ * One sync round with the account. Resolves true when this device and the account match.
+ * Safe to call at any time: rounds never overlap, and a failed round changes nothing.
+ */
+async function syncNow() {
   clearTimeout(session.saveTimer);
   session.saveTimer = null;
-  if (!session.memberId || !session.backend) return Promise.resolve();
-  const p = session.backend.saveUserData(session.memberId, JSON.stringify(state), state.savedAt || Date.now())
-    .then(() => { if (session.pending === p) setSync('saved'); })
-    .catch(() => { setSync('error'); session.saveTimer = setTimeout(cloudSaveNow, 15000); });
-  session.pending = p;
-  return p;
-}
-
-/** Push any waiting change straight away (when leaving the app or signing out). */
-function flushCloudSave() {
-  if (session.saveTimer) return cloudSaveNow();
-  return session.pending || Promise.resolve();
-}
-
-async function pullRemote() {
-  try {
-    const r = await session.backend.loadUserData(session.memberId);
-    if (!r) return;
-    const remote = migrate(JSON.parse(r.stateJson));
-    if (!remote.savedAt) remote.savedAt = r.clientUpdatedAt;
-    if (newerCopy(state.savedAt, remote.savedAt) === 'remote') {
-      state = remote;
-      save(state, undefined, session.storageKey, { touch: false });
-      applyTheme();
-      render();
+  if (!session.memberId) return true;
+  if (session.syncing) {
+    await session.syncing.catch(() => {});
+    if (!session.dirty && session.ready) return true;
+  }
+  if (!session.backend) {
+    // Firebase hasn't loaded yet (the app opened from the device copy). Loading it fires the
+    // sign-in check, which starts a sync once it knows who is signed in.
+    ensureBackend().catch(() => { session.offline = true; setSync('offline'); });
+    return false;
+  }
+  const run = (async () => {
+    const memberId = session.memberId;
+    const rev = session.rev;
+    if (session.sync !== 'saving') setSync('saving');
+    try {
+      const r = await syncOnce({
+        backend: session.backend, memberId, parse: migrate,
+        local: hasAnyData(state) ? state : null,
+      });
+      if (session.memberId !== memberId) return false;
+      session.ready = true;
+      session.offline = false;
+      if (session.rev !== rev) {
+        // Something was changed while the round was running. Fold in what came down and go again.
+        if (r.state) state = mergeStates(state, r.state);
+        save(state, undefined, session.storageKey, { touch: false });
+        setDirty(true);
+        scheduleSync(400);
+        return false;
+      }
+      if (r.state && r.changedLocal) {
+        state = r.state;
+        save(state, undefined, session.storageKey, { touch: false });
+        softRender();
+      }
+      setDirty(false);
+      setSync('saved');
+      return true;
+    } catch {
+      if (session.memberId !== memberId) return false;
+      setSync(navigator.onLine === false ? 'offline' : 'error');
+      session.saveTimer = setTimeout(() => { syncNow(); }, 20000);
+      return false;
     }
-  } catch { /* stay with what's on this device */ }
+  })();
+  session.syncing = run;
+  try { return await run; } finally { if (session.syncing === run) session.syncing = null; }
 }
 
 const LAST_USER_KEY = 'paceglass:lastUser';
@@ -1855,11 +2587,17 @@ function setGuest(on) {
 }
 
 /** Load Firebase and start listening for sign-in, if that hasn't happened yet. */
-async function ensureBackend() {
-  if (session.backend) return session.backend;
-  session.backend = await getBackend('app');
-  session.backend.onAuth((user) => { handleAuth(user); });
-  return session.backend;
+let backendLoading = null;
+function ensureBackend() {
+  if (session.backend) return Promise.resolve(session.backend);
+  if (!backendLoading) {
+    backendLoading = getBackend('app').then((backend) => {
+      session.backend = backend;
+      backend.onAuth((user) => { handleAuth(user); });
+      return backend;
+    }).finally(() => { backendLoading = null; });
+  }
+  return backendLoading;
 }
 
 const GATE_MARK = `<div class="gate-mark" aria-hidden="true">${glassSVG({ kind: 'drink', level: 0.45 })}</div>`;
@@ -1871,14 +2609,14 @@ function showGate(kind, opts = {}) {
   const gate = $('#gate');
   gate.hidden = false;
   if (kind === 'loading') {
-    gate.innerHTML = `<section class="card signin-card"><span class="badge">Paceglass</span><p class="muted">${esc(opts.text || 'Loading…')}</p></section>`;
+    gate.innerHTML = `<section class="card signin-card loading-card">${GATE_MARK}<p class="muted">${esc(opts.text || 'Loading…')}</p></section>`;
   } else if (kind === 'welcome') {
     gate.innerHTML = `
       <section class="card signin-card welcome-card">
         ${GATE_MARK}
-        <h1 id="gate-title">Welcome to Paceglass</h1>
-        <p class="muted">Track your drinking, see your progress and work towards your goals at your own pace.</p>
-        <button class="btn btn-primary btn-block" type="button" data-action="gate-code">Sign in</button>
+        <h1 id="gate-title">Drink less, at your pace</h1>
+        <p class="muted">Paceglass helps you track what you drink, see your progress and get through the hard moments.</p>
+        <button class="btn btn-primary btn-block" type="button" data-action="gate-code">Sign in with a code</button>
         <button class="btn btn-quiet btn-block" type="button" data-action="gate-guest">Continue without signing in</button>
         <p class="tiny">Signing in needs the personal code you were given, and keeps your log backed up. Without signing in, your log stays on this device only.</p>
         ${ADMIN_LINK}
@@ -1889,7 +2627,7 @@ function showGate(kind, opts = {}) {
         <span class="badge">Paceglass</span>
         <h1 id="gate-title">Sign in with your code</h1>
         <p class="muted">Enter the personal code you were given.</p>
-        <div class="secure-note"><b>Private.</b> Your code is checked securely, and your log is only shown to you.</div>
+        <div class="secure-note"><b>Private.</b> Your code opens your log, so treat it like a password.</div>
         <form id="gate-form" class="signin-form" novalidate>
           <div class="field">
             <label for="g-code">Your code</label>
@@ -1924,6 +2662,15 @@ function showGate(kind, opts = {}) {
         <button class="btn btn-quiet btn-block" type="button" data-action="gate-guest">Continue without signing in</button>
         ${ADMIN_LINK}
       </section>`;
+  } else if (kind === 'retry') {
+    gate.innerHTML = `
+      <section class="card signin-card">
+        <span class="badge">Paceglass</span>
+        <h1 id="gate-title">Couldn't load your log</h1>
+        <p class="muted">Your code is fine, but Paceglass couldn't download your log just now. Nothing has been changed. Check your connection and try again.</p>
+        <button class="btn btn-primary btn-block" type="button" data-action="gate-reload-log">Try again</button>
+        <button class="btn btn-quiet btn-block" type="button" data-action="sign-out">Use a different code</button>
+      </section>`;
   }
 }
 
@@ -1933,8 +2680,34 @@ function hideGate() {
   $('#gate').innerHTML = '';
 }
 
+/** Forget who is signed in on this device. The device copy is kept when it has unsaved changes. */
+function leaveSession({ keepLocal = false } = {}) {
+  clearTimeout(session.saveTimer);
+  session.saveTimer = null;
+  const key = session.storageKey;
+  const memberId = session.memberId;
+  try { localStorage.removeItem(LAST_USER_KEY); } catch { /* ignore */ }
+  if (!keepLocal && key !== STORAGE_KEY) {
+    removeStored(undefined, key);
+    try { if (memberId) localStorage.removeItem(dirtyKey(memberId)); } catch { /* ignore */ }
+  }
+  state = createState();
+  Object.assign(session, {
+    user: null, memberId: null, name: '', storageKey: STORAGE_KEY, entered: false,
+    ready: false, dirty: false, offline: false, sync: 'idle', pendingEntry: null,
+  });
+  setSync('idle');
+}
+
 async function handleAuth(user) {
   if (!user) {
+    if (session.entered && session.memberId) {
+      // The app was opened from this device's copy, but the sign-in has ended (for example the
+      // code was replaced). Keep the device copy and ask for the code again.
+      leaveSession({ keepLocal: true });
+      showGate('code', { message: 'Sign in again to carry on. What\'s on this device is safe.' });
+      return;
+    }
     session.user = null;
     session.memberId = null;
     if (isGuest()) return; // using Paceglass without signing in
@@ -1942,7 +2715,8 @@ async function handleAuth(user) {
     session.wantCode = false;
     return;
   }
-  showGate('loading', { text: 'Opening your log…' });
+  const already = session.entered && session.memberId && session.user?.uid === user.uid;
+  if (!already) showGate('loading', { text: 'Opening your log…' });
   let access;
   try {
     access = await session.backend.getAccess(user);
@@ -1951,67 +2725,96 @@ async function handleAuth(user) {
     if (last && last.uid === user.uid) access = { memberId: last.memberId, name: last.name, status: 'active' };
     else { showGate('code', { message: friendlyError(err), tone: 'error' }); return; }
   }
-  if (!access || access.status !== 'active') { showGate('noaccess', { paused: access?.status === 'disabled' }); return; }
+  if (!access || access.status !== 'active') {
+    if (already) leaveSession({ keepLocal: true });
+    showGate('noaccess', { paused: access?.status === 'disabled' });
+    return;
+  }
+  if (already && access.memberId === session.memberId) {
+    // Already open from the device copy: confirm who it is and sync quietly behind the screen.
+    session.user = user;
+    if (access.name && access.name !== session.name) { session.name = access.name; render(); }
+    session.offline = false;
+    rememberUser();
+    syncNow();
+    return;
+  }
   await enterApp(user, access);
 }
 
 async function enterApp(user, access) {
-  session.user = user;
-  session.memberId = access.memberId;
-  session.name = access.name || '';
-  session.offline = false;
-  session.storageKey = userStorageKey(access.memberId);
-  rememberUser();
+  const memberId = access.memberId;
+  const key = userStorageKey(memberId);
+  // What this device already holds: the person's own copy, and any log kept here without signing in.
+  let local = hasStoredState(undefined, key) ? load(undefined, new Date(), key) : null;
+  if (local && !hasAnyData(local)) local = null;
+  let guest = hasStoredState(undefined, STORAGE_KEY) ? load() : null;
+  if (guest && !hasAnyData(guest)) guest = null;
+  const device = guest ? mergeStates(local, guest, { settings: local ? 'a' : 'b' }) : local;
 
-  // This device's copy: the person's own, or a log kept here before sign-in was set up.
-  let local = hasStoredState(undefined, session.storageKey) ? load(undefined, new Date(), session.storageKey) : null;
-  let fromLegacy = false;
-  if (!local && hasStoredState(undefined, STORAGE_KEY)) {
-    const legacy = load();
-    if (hasAnyData(legacy)) { local = legacy; fromLegacy = true; }
-  }
-  let remote = null;
+  let result = null;
   try {
-    const r = await session.backend.loadUserData(access.memberId);
-    if (r) {
-      remote = migrate(JSON.parse(r.stateJson));
-      if (!remote.savedAt) remote.savedAt = r.clientUpdatedAt;
-    }
+    result = await syncOnce({
+      backend: session.backend, memberId, local: device, parse: migrate,
+      // A log kept without signing in adds its days to the account but doesn't replace the account's settings.
+      settings: guest && !local ? 'b' : 'newer',
+    });
   } catch {
-    setSync('error');
+    if (!local) {
+      // Nothing of this person's is on the device, so there is no safe copy to open. Opening an
+      // empty log here is how a whole account used to get overwritten. Ask to try again instead.
+      session.pendingEntry = { user, access };
+      showGate('retry');
+      return;
+    }
   }
-  const pick = !remote ? 'local' : !local ? 'remote' : newerCopy(local.savedAt, remote.savedAt);
-  state = pick === 'remote' ? remote : (local || createState());
-  save(state, undefined, session.storageKey, { touch: !state.savedAt });
-  if (pick !== 'remote' && hasAnyData(state)) scheduleCloudSave(0);
-  if (fromLegacy && pick !== 'remote') removeStored(undefined, STORAGE_KEY);
+
+  Object.assign(session, {
+    user, memberId, name: access.name || '', storageKey: key, entered: true,
+    offline: false, ready: Boolean(result), pendingEntry: null,
+  });
+  state = result?.state || device || createState();
+  save(state, undefined, key, { touch: !state.savedAt });
+  if (guest) removeStored(undefined, STORAGE_KEY); // it now lives in the person's own copy
+  setGuest(false);
+  rememberUser();
+  if (result) { setDirty(false); setSync('saved'); } else { setDirty(true); setSync('error'); scheduleSync(20000); }
   hideGate();
   startApp();
 }
 
-/** No connection when opening the app: carry on with this device's copy for the last person signed in. */
-function enterOffline(last) {
-  session.user = { uid: last.uid, email: '' };
-  session.memberId = last.memberId;
-  session.name = last.name || '';
-  session.offline = true;
-  session.storageKey = userStorageKey(last.memberId);
+/** Open straight away from this device's copy for the last person signed in, then sync behind it. */
+function enterLocal(last) {
+  Object.assign(session, {
+    user: { uid: last.uid, email: '' }, memberId: last.memberId, name: last.name || '',
+    storageKey: userStorageKey(last.memberId), entered: true, ready: false, offline: false,
+  });
+  session.dirty = wasDirty(last.memberId);
   state = load(undefined, new Date(), session.storageKey);
   hideGate();
   startApp();
 }
 
-async function signOutNow() {
-  try { await Promise.race([flushCloudSave(), new Promise((r) => setTimeout(r, 4000))]); } catch { /* ignore */ }
-  const key = session.storageKey;
-  try { localStorage.removeItem(LAST_USER_KEY); } catch { /* ignore */ }
-  if (key !== STORAGE_KEY) removeStored(undefined, key);
-  state = createState();
-  session.user = null;
-  session.memberId = null;
-  session.name = '';
-  session.storageKey = STORAGE_KEY;
-  if (session.backend) await session.backend.signOut(); // onAuth shows the welcome screen
+async function signOutNow({ force = false } = {}) {
+  if (session.memberId && !force) {
+    if (session.dirty || !session.ready) {
+      toast('Saving your changes first…');
+      await Promise.race([syncNow(), new Promise((r) => setTimeout(() => r(false), 8000))]);
+    }
+    if (session.dirty) {
+      confirmSheet({
+        title: 'Some changes aren\'t in your account yet',
+        body: 'Paceglass couldn\'t reach your account just now. If you sign out, those changes stay on this device and are saved to your account the next time you sign in here.',
+        confirmLabel: 'Sign out anyway',
+        cancelLabel: 'Stay signed in',
+        onConfirm: () => signOutNow({ force: true }),
+      });
+      return;
+    }
+  }
+  const backend = session.backend;
+  leaveSession({ keepLocal: session.dirty });
+  if (backend) await backend.signOut().catch(() => showGate('welcome')); // onAuth shows the welcome screen
   else showGate('welcome');
 }
 
@@ -2048,28 +2851,36 @@ document.addEventListener('input', (ev) => {
 });
 
 document.addEventListener('click', (ev) => {
-  const el = ev.target.closest('[data-action="gate-code"], [data-action="gate-back"], [data-action="gate-retry"], [data-action="gate-guest"], [data-action="guest-sign-in"]');
+  const el = ev.target.closest('[data-action="gate-code"], [data-action="gate-back"], [data-action="gate-retry"], [data-action="gate-guest"], [data-action="guest-sign-in"], [data-action="gate-reload-log"]');
   if (!el) return;
   const a = el.dataset.action;
   if (a === 'gate-retry') location.reload();
   else if (a === 'gate-code') showGate('code');
   else if (a === 'gate-back') showGate('welcome');
-  else if (a === 'gate-guest') {
+  else if (a === 'gate-reload-log') {
+    const p = session.pendingEntry;
+    if (!p) { location.reload(); return; }
+    showGate('loading', { text: 'Opening your log…' });
+    enterApp(p.user, p.access);
+  } else if (a === 'gate-guest') {
     setGuest(true);
     state = load();
     session.storageKey = STORAGE_KEY;
     hideGate();
     startApp();
   } else if (a === 'guest-sign-in') {
-    // From Settings while using Paceglass without signing in.
+    // From Settings while using Paceglass without signing in. The log on this device stays
+    // where it is until sign-in succeeds, then it's merged into the account.
     setGuest(false);
-    flushCloudSave();
     if (session.backend) { showGate('code'); return; }
     session.wantCode = true;
     showGate('loading');
-    ensureBackend().catch(() => showGate('offline'));
+    ensureBackend().catch(() => { setGuest(true); showGate('offline'); });
   }
 });
+
+window.addEventListener('online', () => { if (session.memberId) { session.offline = false; syncNow(); } });
+window.addEventListener('offline', () => { if (session.memberId) setSync('offline'); });
 
 /**
  * The refresh button: save anything waiting, fetch the latest version of the app and reload.
@@ -2080,7 +2891,7 @@ async function refreshApp(btn) {
   if (!navigator.onLine) { toast('You\'re offline. Refresh when you\'re back online.'); return; }
   btn.classList.add('spinning');
   btn.disabled = true;
-  try { await Promise.race([flushCloudSave(), new Promise((r) => setTimeout(r, 3000))]); } catch { /* ignore */ }
+  try { if (session.memberId && session.dirty) await Promise.race([syncNow(), new Promise((r) => setTimeout(r, 4000))]); } catch { /* ignore */ }
   try {
     const res = await fetch('./index.html', { cache: 'no-store' });
     if (!res.ok) throw new Error('unreachable');
@@ -2101,14 +2912,14 @@ async function refreshApp(btn) {
 
 function startApp() {
   applyTheme();
-  setTab(ui.tab);
+  setTab(TABS.includes(ui.tab) ? ui.tab : 'today');
   if (!state.settings.onboarded) { ui.onboardStep = 0; renderOnboarding(); openSheet('sheet-onboarding'); }
 }
 
 async function boot() {
   try {
     const saved = sessionStorage.getItem('paceglass:tab');
-    if (saved) ui.tab = saved;
+    if (saved && TABS.includes(saved)) ui.tab = saved;
   } catch { /* ignore */ }
 
   if (!cloudEnabled() || isGuest()) {
@@ -2116,13 +2927,20 @@ async function boot() {
     startApp();
     return;
   }
+  // Signed in here before: open from this device's copy straight away and sync behind it,
+  // so the glass is there even on poor reception.
+  const last = lastUser();
+  if (last && hasStoredState(undefined, userStorageKey(last.memberId))) {
+    enterLocal(last);
+    setSync('saving');
+    ensureBackend().catch(() => { session.offline = true; setSync('offline'); });
+    return;
+  }
   showGate('loading');
   try {
     await ensureBackend();
   } catch {
-    const last = lastUser();
-    if (last) enterOffline(last);
-    else showGate('offline');
+    showGate('offline');
   }
 }
 

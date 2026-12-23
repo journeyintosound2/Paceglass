@@ -5,11 +5,11 @@
 // referenced in docs/CONTENT-SOURCES.md. Keep the tone plain, warm and non-judgemental:
 // "you might notice", never "you will", and never shame a slip.
 
-import { addDays, toKey } from './dates.js';
+import { addDays, dayKeyFor } from './dates.js';
 import { limitsOn } from './limits.js';
 import { AF_DAYS_FROM_WEEKLY, HEAVY_PER_WEEK } from './plan.js';
 import { dayTotal } from './store.js';
-import { currentAfStreak, heaviestRecentDay, hoursAlcoholFree, summariseRange, weekSummary } from './stats.js';
+import { currentAfStreak, heaviestRecentDay, hoursAlcoholFree, recentDailyAverage, summariseRange, weekSummary } from './stats.js';
 
 export const PHASES = [
   {
@@ -181,7 +181,15 @@ export function todayMessage(state, todayKey_, now = new Date()) {
     };
   }
 
-  const tapering = lim.fromPlan && lim.weekly > AF_DAYS_FROM_WEEKLY;
+  // Never suggest a sudden alcohol-free day to someone who is drinking heavily, plan or no plan.
+  const tapering = (lim.fromPlan && lim.weekly > AF_DAYS_FROM_WEEKLY) || isDrinkingHeavily(state, todayKey_);
+  const cap = Number(day?.cap) || 0;
+  if (cap > 0 && cap < lim.daily) {
+    if (total > cap) {
+      return { tone: 'limit', text: `You planned on ${fmtNum(cap)} tonight and you're at ${fmtNum(total)}. If you'd like to stop here, switching to water or something alcohol-free now makes it easier.` };
+    }
+    if (total >= cap) return { tone: 'limit', text: `That's the ${fmtNum(cap)} you planned for tonight. Nicely paced.` };
+  }
   if (total > lim.daily) {
     return {
       tone: 'limit',
@@ -220,18 +228,45 @@ export function paceNote(state, todayKey_, now = new Date()) {
 }
 
 /**
- * Whether to show the "talk to a GP before stopping" card. Shown to people taking a break
- * or stopping whose baseline or recent days suggest heavier daily drinking, during the
- * first week, when withdrawal risk is highest.
+ * Drinking heavily at the moment, going by what they told us and what they've logged:
+ * a usual week of 35 or more (about 5 a day), an average of 5 or more a day over the filled-in
+ * days of the last fortnight, or 8 or more on a single recent day.
+ * A cautious app heuristic, not a clinical cut-off.
  */
-export function needsWithdrawalCaution(state, now = new Date()) {
-  const { goalMode, baselinePerWeek } = state.settings;
-  if (goalMode === 'cutback') return false;
-  const heavyBaseline = Number(baselinePerWeek) >= 35; // about 5 or more most days
-  const todayKey_ = toKey(now);
-  const heavyRecent = heaviestRecentDay(state, todayKey_, 14) >= 8;
-  return (heavyBaseline || heavyRecent) && hoursAlcoholFree(state, now) < 24 * 7;
+export function isDrinkingHeavily(state, todayKey_) {
+  if (Number(state.settings.baselinePerWeek) >= HEAVY_PER_WEEK) return true;
+  const recent = recentDailyAverage(state, todayKey_, 14);
+  if (recent.loggedDays >= 4 && recent.average >= 5) return true;
+  return heaviestRecentDay(state, todayKey_, 14) >= 8;
 }
+
+/**
+ * Which withdrawal warning to show, if any. It depends on how much someone drinks, not on
+ * which goal they picked:
+ *   'stopping'  taking a break or stopping after heavy drinking, for the first week without a
+ *               drink (only days that were filled in count towards that week)
+ *   'cutting'   cutting back from heavy drinking to less than half in one go, without a
+ *               step-down plan
+ *   null        no warning
+ */
+export function withdrawalCaution(state, now = new Date()) {
+  const { goalMode, baselinePerWeek, weeklyLimit, plan } = state.settings;
+  const todayKey_ = dayKeyFor(now);
+  if (!isDrinkingHeavily(state, todayKey_)) return null;
+  if (goalMode !== 'cutback') return hoursAlcoholFree(state, now) < 24 * 7 ? 'stopping' : null;
+  if (plan) return null; // the plan has its own check-ins and symptoms button
+  const base = Math.max(Number(baselinePerWeek) || 0, recentDailyAverage(state, todayKey_, 14).average * 7);
+  return (Number(weeklyLimit) || 0) <= base / 2 ? 'cutting' : null;
+}
+
+export function needsWithdrawalCaution(state, now = new Date()) {
+  return withdrawalCaution(state, now) !== null;
+}
+
+export const CUTTING_SAFETY_TEXT =
+  'If you have been drinking heavily most days, cutting down a lot in one go can cause alcohol withdrawal, which can be dangerous. ' +
+  'Signs include shaking, sweating, a racing heart, nausea, strong anxiety, confusion or seeing things that aren\'t there. ' +
+  'Coming down a step at a time is safer. Talk to a GP before you start. If someone has a seizure or is very confused, call 000.';
 
 export const SAFETY_TEXT =
   'If you have been drinking heavily most days, stopping suddenly can cause alcohol withdrawal, which can be dangerous. ' +
@@ -346,7 +381,18 @@ export function planStageFor(plan, index) {
   if (!plan) return null;
   const step = plan.steps[index];
   const isLast = index === plan.steps.length - 1;
-  if (isLast) return PLAN_STAGES.find((s) => s.id === 'target');
+  if (isLast) {
+    const stage = PLAN_STAGES.find((s) => s.id === 'target');
+    if (plan.targetPerWeek <= 10) return stage;
+    // Above the guideline, don't describe the target as low risk.
+    return {
+      ...stage,
+      gains: [
+        `You've come down from ${plan.currentPerWeek} a week to ${plan.targetPerWeek}. Every drink fewer lowers your risk of harm.`,
+        'The Australian guideline is no more than 10 a week and no more than 4 on any day. When you\'re ready, you can build another plan from here towards that.',
+      ],
+    };
+  }
   if (index === 0) return PLAN_STAGES[0];
   if (step.weekly <= plan.currentPerWeek / 2) return PLAN_STAGES.find((s) => s.id === 'halfway');
   if (step.weekly <= AF_DAYS_FROM_WEEKLY) return PLAN_STAGES.find((s) => s.id === 'af-days');
@@ -366,3 +412,12 @@ export const PLAN_SAFETY_TEXT =
   'Cutting down gradually is safer than stopping suddenly, but if you have been drinking heavily every day you can still get withdrawal symptoms. ' +
   'Talk to your GP before you start. They can check your plan, and some people need medication to cut down safely. ' +
   'If you have ever had a seizure or hallucinations when stopping or cutting down, don\'t do this on your own. Get medical help first.';
+
+/** A short greeting for the top of the Today screen. */
+export function greeting(now = new Date()) {
+  const h = now.getHours();
+  if (h < 4) return 'Still up';
+  if (h < 12) return 'Good morning';
+  if (h < 17) return 'Good afternoon';
+  return 'Good evening';
+}

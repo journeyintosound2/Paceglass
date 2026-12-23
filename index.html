@@ -5,9 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Paceglass</title>
   <meta name="description" content="A private drink tracker to help you cut back or take a break from alcohol.">
-  <meta name="theme-color" content="#0A1B45">
+  <meta name="theme-color" content="#f3f5fa" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0a1020" media="(prefers-color-scheme: dark)">
   <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="Paceglass">
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
@@ -24,12 +25,14 @@
     <div class="appbar-inner">
       <span class="brand">
         <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 32 32"><path d="M7 6h18l-2.2 19.2A2.5 2.5 0 0 1 20.3 27.5h-8.6a2.5 2.5 0 0 1-2.5-2.3L7 6Z" fill="none" stroke="#1d4ed8" stroke-width="2.4" stroke-linejoin="round"/><path d="M8.4 16h15.2l-1 9.1a1.6 1.6 0 0 1-1.6 1.4h-10a1.6 1.6 0 0 1-1.6-1.4Z" fill="#60a5fa"/></svg>
+          <svg viewBox="0 0 32 32"><path d="M7 6h18l-2.2 19.2A2.5 2.5 0 0 1 20.3 27.5h-8.6a2.5 2.5 0 0 1-2.5-2.3L7 6Z" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round"/><path d="M8.4 16h15.2l-1 9.1a1.6 1.6 0 0 1-1.6 1.4h-10a1.6 1.6 0 0 1-1.6-1.4Z" fill="currentColor" opacity=".55"/></svg>
         </span>
-        <span class="brand-text"><b>Paceglass</b><small>Drink less, at your pace</small></span>
+        <b class="brand-name">Paceglass</b>
+        <span class="sync-dot" id="sync-dot" role="img" aria-label="Not saved to your account yet" hidden></span>
       </span>
       <div class="appbar-actions">
-        <button class="appbar-btn" type="button" data-action="open-craving">Craving?</button>
+        <button class="appbar-btn" type="button" data-action="open-craving">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12c2.5-3.4 5-3.4 7.5 0s5 3.4 7.5 0 3.5-2.4 5-1.2"/></svg>Craving?</button>
         <button class="appbar-icon" type="button" data-action="refresh-app" aria-label="Refresh Paceglass" title="Refresh">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 4v5h-5"/></svg>
         </button>
@@ -43,6 +46,7 @@
     <section id="view-today" class="view" aria-labelledby="today-title"></section>
     <section id="view-calendar" class="view" aria-labelledby="calendar-title" hidden></section>
     <section id="view-insights" class="view" aria-labelledby="insights-title" hidden></section>
+    <section id="view-toolkit" class="view" aria-labelledby="toolkit-title" hidden></section>
     <section id="view-settings" class="view" aria-labelledby="settings-title" hidden></section>
   </main>
 
@@ -59,6 +63,10 @@
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>
       <span>Insights</span>
     </button>
+    <button type="button" data-tab="toolkit">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.5s-7.5-4.4-7.5-10A4.3 4.3 0 0 1 12 7.8a4.3 4.3 0 0 1 7.5 2.7c0 5.6-7.5 10-7.5 10Z"/></svg>
+      <span>Toolkit</span>
+    </button>
     <button type="button" data-tab="settings">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>
       <span>Settings</span>
@@ -71,6 +79,10 @@
   <dialog id="sheet-craving" class="sheet" aria-labelledby="craving-title"></dialog>
   <dialog id="sheet-plan" class="sheet sheet-tall" aria-labelledby="plan-title"></dialog>
   <dialog id="sheet-symptoms" class="sheet" aria-labelledby="symptoms-title"></dialog>
+  <dialog id="sheet-breathe" class="sheet" aria-labelledby="breathe-title"></dialog>
+  <dialog id="sheet-cap" class="sheet" aria-labelledby="cap-title"></dialog>
+  <dialog id="sheet-read" class="sheet" aria-labelledby="read-title"></dialog>
+  <dialog id="sheet-confirm" class="sheet" aria-labelledby="confirm-title"></dialog>
   <dialog id="sheet-onboarding" class="sheet sheet-full" aria-labelledby="onboard-title"></dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>

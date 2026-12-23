@@ -33,22 +33,33 @@
 - [x] Editable "My drinks": add, change, remove (with undo), hold-and-drag to reorder, drink icons
 - [x] Refresh button and automatic updates
 
+## v0.6
+
+- [x] Syncing merges the device and the account day by day, so signing in, a second device or a failed download can no longer drop entries
+- [x] Withdrawal warning based on how much someone drinks, whichever goal they chose
+- [x] Blank days no longer count as alcohol-free; a day runs from 4 am to 4 am
+- [x] Daily mood and craving check-in, with charts and plain-language findings
+- [x] "Plan tonight" with a line on the glass
+- [x] Milestones, break length with a countdown and a finish-line choice
+- [x] Toolkit tab: craving timer, breathing, withdrawal signs, reasons, 21 daily reads, support lines
+- [x] Daily reminder through the phone's calendar
+- [x] Patterns: day of the week, time of evening, drink types
+- [x] New look, and a confirmation before restoring a backup, deleting data or signing out with unsaved changes
+
 ## Next: things to learn from testing
 
 - Is tapping the glass obvious, or does it need a separate "Add" button?
-- Do people want to log *before* drinking (planning) as well as during?
-- Is the weekly view more useful than the month for cutting back?
-- Which insight messages feel helpful, and which feel preachy?
+- Does the calendar reminder work well enough on iPhone and Android, or is push worth the extra setup?
+- Which daily reads feel helpful, and which feel preachy?
+- Do the pattern and mood findings read as useful or as judgement?
 
 ## Planned
 
-- **Account deletion.** Let people delete their own log from Settings, and have replaced or removed codes' hidden sign-in accounts deleted automatically. The second needs a small Cloud Function.
+- **Account deletion.** Let people delete their own log and sign-in from Settings, and have replaced or removed codes' hidden sign-in accounts deleted automatically. The second needs a small Cloud Function. "Delete all data" in Settings currently clears the log on the device and in the account, but not the sign-in itself.
+- **Privacy and consent step** before first use, and admin notes that the person they are about cannot read (this needs a change to `firestore.rules`).
+- **Keep past limits.** Weeks are currently judged against today's limits, so changing a limit changes how past weeks look.
 - **App Check.** Turn on Firebase App Check to limit the project to the real app.
-- **Reminders.** An evening nudge to log today, and a check-in at the user's usual drinking time. This needs push notifications. On iPhone, web push only works once the app is added to the home screen (iOS 16.4+).
-- **Take-a-break length.** "30 days" or "until 1 Feb", with a countdown and a finish-line moment.
-- **Mood and craving check-ins.** A one-tap daily mood and craving strength, so insights can say things like "your cravings have dropped since week one".
-- **Night-out plans.** "Tonight I'll have no more than 2." The glass shows the plan line, and you get a gentle nudge when you reach it.
-- **Milestones.** Quiet acknowledgement at 1, 7, 30, 90 and 365 days alcohol-free.
+- **Push reminders,** if the calendar reminder is not enough. On iPhone, web push only works once the app is added to the home screen (iOS 16.4+).
 - **End-to-end encryption** of the saved log, so not even the Firebase project owner could read it.
 - **App stores.** Wrap the same code with Capacitor for iOS and Android if wider distribution is wanted.
 - **Accessibility audit.** Screen-reader pass with VoiceOver and TalkBack.
